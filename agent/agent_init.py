@@ -226,6 +226,7 @@ def init_agent(
     pass_session_id: bool = False,
     self_review_mode: str = "auto",
     required_final_tool_names: List[str] = None,
+    required_final_tool_contract: Optional[Dict[str, str]] = None,
     required_final_tool_max_attempts: int = 2,
     required_final_tool_instruction: str = None,
 ):
@@ -277,6 +278,10 @@ def init_agent(
         load_soul_identity (bool): If True, still use ~/.hermes/SOUL.md as the primary
             identity even when skip_context_files=True. Project context files from the cwd
             remain skipped.
+        required_final_tool_contract (Dict[str, str]): Optional strict final-tool
+            contract with ``tool_name``, ``receipt_kind``, and ``scope_id``.
+            When set, it takes precedence over ``required_final_tool_names`` and
+            completion requires an exact, current-turn receipt match.
     """
     _install_safe_stdio()
 
@@ -314,7 +319,29 @@ def init_agent(
         for name in (required_final_tool_names or [])
         if str(name or "").strip()
     ]
+    agent.required_final_tool_contract = None
+    if required_final_tool_contract is not None:
+        if not isinstance(required_final_tool_contract, dict):
+            raise ValueError("required_final_tool_contract must be a mapping")
+        contract = {
+            key: str(required_final_tool_contract.get(key) or "").strip()
+            for key in ("tool_name", "receipt_kind", "scope_id")
+        }
+        missing = [key for key, value in contract.items() if not value]
+        if missing:
+            raise ValueError(
+                "required_final_tool_contract missing non-empty field(s): "
+                + ", ".join(missing)
+            )
+        agent.required_final_tool_contract = contract
+        # The typed contract is a singular commit boundary and takes
+        # precedence over the legacy OR-list.  This also keeps the repair
+        # prompt from suggesting an unrelated legacy delivery tool that could
+        # never satisfy the typed receipt requirement.
+        agent.required_final_tool_names = [contract["tool_name"]]
     agent._required_final_tool_name_set = set(agent.required_final_tool_names)
+    agent._required_final_tool_active_call_ids = set()
+    agent.required_final_tool_receipt = None
     agent.required_final_tool_max_attempts = max(0, int(required_final_tool_max_attempts or 0))
     agent.required_final_tool_instruction = str(required_final_tool_instruction or "").strip()
     agent.memory_notifications = "on"  # Memory update notifications: "off", "on", "verbose"

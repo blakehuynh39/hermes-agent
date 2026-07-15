@@ -25,6 +25,10 @@ from __future__ import annotations
 import os
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
+from agent.required_final_tool import (
+    TYPED_FINAL_TOOL_ACKNOWLEDGEMENT,
+    sanitize_typed_final_tool_messages,
+)
 
 
 def finalize_turn(
@@ -174,6 +178,22 @@ def finalize_turn(
         _cleanup_errors.append(f"persist_session: {_persist_err}")
         logger.error("finalize_turn: _persist_session failed: %s", _persist_err, exc_info=True)
 
+    # A verified typed commit makes model-authored final prose non-canonical.
+    # Preserve the real transcript above, then expose only a deterministic
+    # acknowledgement and a redacted copy to hooks/subprocess callers.
+    _verified_final_tool_receipt = None
+    _public_messages = messages
+    if getattr(agent, "required_final_tool_contract", None):
+        _verified_final_tool_receipt = agent._find_required_final_tool_receipt(
+            messages
+        )
+        if _verified_final_tool_receipt is not None:
+            final_response = TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
+            _public_messages = sanitize_typed_final_tool_messages(
+                messages,
+                _verified_final_tool_receipt,
+            )
+
     # ── Turn-exit diagnostic log ─────────────────────────────────────
     # Always logged at INFO so agent.log captures WHY every turn ended.
     # When the last message is a tool result (agent was mid-work), log
@@ -233,7 +253,11 @@ def finalize_turn(
     # Gate: only applied when a real text response exists for this
     # turn and the user didn't interrupt.  Empty/interrupted turns
     # already have other surface text that shouldn't be augmented.
-    if final_response and not interrupted:
+    if (
+        final_response
+        and not interrupted
+        and _verified_final_tool_receipt is None
+    ):
         try:
             _failed = getattr(agent, "_turn_failed_file_mutations", None) or {}
             if _failed and agent._file_mutation_verifier_enabled():
@@ -259,7 +283,7 @@ def finalize_turn(
     #     an empty response, the "(empty)" terminal sentinel, or a
     #     suspiciously short partial fragment with no terminating
     #     punctuation (e.g. "The").  A real short answer keeps its text.
-    if not interrupted:
+    if not interrupted and _verified_final_tool_receipt is None:
         try:
             if agent._turn_completion_explainer_enabled():
                 _stripped = (final_response or "").strip()
@@ -292,13 +316,17 @@ def finalize_turn(
         except Exception as _exp_err:
             logger.debug("turn-completion explainer failed: %s", _exp_err)
 
-    _response_transformed = False
+    _response_transformed = _verified_final_tool_receipt is not None
 
     # Plugin hook: transform_llm_output
     # Fired once per turn after the tool-calling loop completes.
     # Plugins can transform the LLM's output text before it's returned.
     # First hook to return a string wins; None/empty return leaves text unchanged.
-    if final_response and not interrupted:
+    if (
+        final_response
+        and not interrupted
+        and _verified_final_tool_receipt is None
+    ):
         try:
             from hermes_cli.plugins import invoke_hook as _invoke_hook
             _transform_results = _invoke_hook(
@@ -330,9 +358,10 @@ def finalize_turn(
                 turn_id=turn_id,
                 user_message=original_user_message,
                 assistant_response=final_response,
-                conversation_history=list(messages),
+                conversation_history=list(_public_messages),
                 model=agent.model,
                 platform=getattr(agent, "platform", None) or "",
+                required_final_tool_receipt=_verified_final_tool_receipt,
             )
         except Exception as exc:
             logger.warning("post_llm_call hook failed: %s", exc)
@@ -347,7 +376,7 @@ def finalize_turn(
     # with reasoning=None, so picking only the last assistant would
     # silently drop legitimate same-turn reasoning.
     last_reasoning = None
-    for msg in reversed(messages):
+    for msg in reversed(_public_messages):
         if msg.get("role") == "user":
             break  # turn boundary — don't cross into prior turns
         if msg.get("role") == "assistant" and msg.get("reasoning"):
@@ -358,7 +387,7 @@ def finalize_turn(
     result = {
         "final_response": final_response,
         "last_reasoning": last_reasoning,
-        "messages": messages,
+        "messages": _public_messages,
         "api_calls": api_call_count,
         "completed": completed,
         "turn_exit_reason": _turn_exit_reason,
@@ -399,6 +428,10 @@ def finalize_turn(
     if getattr(agent, "required_final_tool_names", None):
         result["required_final_tool_names"] = list(agent.required_final_tool_names)
         result["required_final_tool_delivered"] = agent._has_required_final_tool_delivery(messages)
+        if getattr(agent, "required_final_tool_contract", None):
+            receipt = _verified_final_tool_receipt
+            if receipt is not None:
+                result["required_final_tool_receipt"] = receipt
     if repair_mode:
         result["repair_mode"] = True
     # Surface any post-loop cleanup failures so the caller can distinguish a
@@ -437,7 +470,7 @@ def finalize_turn(
         original_user_message=original_user_message,
         final_response=final_response,
         interrupted=interrupted,
-        messages=messages,
+        messages=_public_messages,
     )
 
     # Background memory/skill review — runs AFTER the response is delivered
@@ -445,7 +478,7 @@ def finalize_turn(
     if final_response and not interrupted and (_should_review_memory or _should_review_skills):
         try:
             agent._spawn_background_review(
-                messages_snapshot=list(messages),
+                messages_snapshot=list(_public_messages),
                 review_memory=_should_review_memory,
                 review_skills=_should_review_skills,
             )
@@ -473,6 +506,9 @@ def finalize_turn(
             interrupted=interrupted,
             model=agent.model,
             platform=getattr(agent, "platform", None) or "",
+            required_final_tool_receipt=result.get(
+                "required_final_tool_receipt"
+            ),
         )
     except Exception as exc:
         logger.warning("on_session_end hook failed: %s", exc)

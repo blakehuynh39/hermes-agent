@@ -430,6 +430,7 @@ class AIAgent:
         pass_session_id: bool = False,
         self_review_mode: str = "auto",
         required_final_tool_names: List[str] = None,
+        required_final_tool_contract: Optional[Dict[str, str]] = None,
         required_final_tool_max_attempts: int = 2,
         required_final_tool_instruction: str = None,
     ):
@@ -510,6 +511,7 @@ class AIAgent:
             pass_session_id=pass_session_id,
             self_review_mode=self_review_mode,
             required_final_tool_names=required_final_tool_names,
+            required_final_tool_contract=required_final_tool_contract,
             required_final_tool_max_attempts=required_final_tool_max_attempts,
             required_final_tool_instruction=required_final_tool_instruction,
         )
@@ -1638,7 +1640,114 @@ class AIAgent:
         output = payload.get("output")
         return isinstance(output, dict) and output.get("ok") is True
 
+    @staticmethod
+    def _typed_required_final_tool_receipt(
+        content: Any,
+        contract: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """Return the exact typed completion receipt, or ``None``.
+
+        Typed final-tool contracts deliberately do not inherit the permissive
+        legacy delivery heuristics above.  A domain commit is complete only
+        when the tool returns the standard success envelope and the receipt is
+        bound to the requested kind and execution scope.
+        """
+        if not isinstance(content, str):
+            return None
+        try:
+            payload = json.loads(content.strip())
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("status") != "ok":
+            return None
+        receipt = payload.get("completion_receipt")
+        if not isinstance(receipt, dict):
+            return None
+        if receipt.get("kind") != contract.get("receipt_kind"):
+            return None
+        if receipt.get("scope_id") != contract.get("scope_id"):
+            return None
+        return dict(receipt)
+
+    def _record_required_final_tool_calls(self, tool_calls: Any) -> None:
+        """Record typed-contract calls issued during the current agent turn."""
+        contract = getattr(self, "required_final_tool_contract", None)
+        if not contract:
+            return
+        expected_name = contract["tool_name"]
+        active_ids = getattr(self, "_required_final_tool_active_call_ids", None)
+        if not isinstance(active_ids, set):
+            active_ids = set()
+            self._required_final_tool_active_call_ids = active_ids
+        for tool_call in tool_calls or []:
+            if self._get_tool_call_name_static(tool_call) != expected_name:
+                continue
+            call_id = self._get_tool_call_id_static(tool_call)
+            if call_id:
+                active_ids.add(call_id)
+
+    def _find_required_final_tool_receipt(
+        self,
+        messages: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Find a typed receipt with exact current-turn tool-call lineage."""
+        contract = getattr(self, "required_final_tool_contract", None)
+        if not contract:
+            return None
+
+        cached = getattr(self, "required_final_tool_receipt", None)
+        if isinstance(cached, dict):
+            return dict(cached)
+
+        expected_name = contract["tool_name"]
+        active_ids = set(
+            getattr(self, "_required_final_tool_active_call_ids", set()) or set()
+        )
+        if not active_ids:
+            return None
+
+        # Resolve lineage from assistant calls, not from a result message's
+        # untrusted ``name`` field.  A call ID must occur exactly once and its
+        # result must follow that occurrence; this prevents a provider-reused
+        # ID from attaching a prior turn's receipt to a new call.
+        calls_by_id: Dict[str, List[tuple[int, str]]] = {}
+        for message_index, message in enumerate(messages):
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            for tool_call in message.get("tool_calls") or []:
+                call_id = self._get_tool_call_id_static(tool_call)
+                if not call_id or call_id not in active_ids:
+                    continue
+                calls_by_id.setdefault(call_id, []).append(
+                    (message_index, self._get_tool_call_name_static(tool_call))
+                )
+
+        for message_index, message in enumerate(messages):
+            if not isinstance(message, dict) or message.get("role") != "tool":
+                continue
+            call_id = str(message.get("tool_call_id") or "").strip()
+            if call_id not in active_ids:
+                continue
+            call_records = calls_by_id.get(call_id) or []
+            if len(call_records) != 1:
+                continue
+            call_index, call_name = call_records[0]
+            if call_name != expected_name or message_index <= call_index:
+                continue
+            if str(message.get("name") or "").strip() != expected_name:
+                continue
+            receipt = self._typed_required_final_tool_receipt(
+                message.get("content"),
+                contract,
+            )
+            if receipt is not None:
+                self.required_final_tool_receipt = dict(receipt)
+                return receipt
+        return None
+
     def _has_required_final_tool_delivery(self, messages: List[Dict[str, Any]]) -> bool:
+        if getattr(self, "required_final_tool_contract", None):
+            return self._find_required_final_tool_receipt(messages) is not None
         required = set(getattr(self, "_required_final_tool_name_set", set()) or set())
         if not required:
             return True

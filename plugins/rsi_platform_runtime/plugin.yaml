@@ -9,3 +9,4 @@ capabilities:
   execution_scoped_context_supported: true
   execution_envelope_v1_producer: true
   atomic_envelope_writer: true
+  typed_completion_receipts_supported: true

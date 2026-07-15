@@ -3819,6 +3819,293 @@ class TestRunConversation:
         assert result["termination_reason"] == "required_final_tool_missing"
         assert result["required_final_tool_names"] == ["rsi_slack_message_post"]
 
+    def test_typed_required_final_tool_repairs_then_surfaces_exact_receipt(self, agent):
+        self._setup_agent(agent)
+        agent.tools = _make_tool_defs("rsi_review_submit")
+        agent.valid_tool_names = {"rsi_review_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:42",
+        }
+        agent.required_final_tool_names = ["rsi_review_submit"]
+        agent._required_final_tool_name_set = {"rsi_review_submit"}
+        agent.required_final_tool_max_attempts = 1
+
+        report_markdown = "# Canonical review\n\nPRIVATE_REPORT_BODY_42"
+        github_body_markdown = "PRIVATE_GITHUB_BODY_42"
+        model_final_prose = (
+            "# Model-authored review\n\nPRIVATE_MODEL_FINAL_PROSE_42"
+        )
+        commit_call = _mock_tool_call(
+            name="rsi_review_submit",
+            arguments=json.dumps(
+                {
+                    "batch_version": 1,
+                    "report_markdown": report_markdown,
+                    "decisions": [
+                        {
+                            "target_id": "target-1",
+                            "github_body_markdown": github_body_markdown,
+                        }
+                    ],
+                }
+            ),
+            call_id="commit-1",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="Review draft", finish_reason="stop"),
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=[commit_call]),
+            _mock_response(content=model_final_prose, finish_reason="stop"),
+        ]
+        receipt = {
+            "kind": "review_batch_commit",
+            "scope_id": "review-batch:42",
+            "receipt_id": "receipt-42",
+            "report_artifact_id": "report:42",
+            "report_sha256": "a" * 64,
+        }
+
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                return_value=json.dumps(
+                    {"status": "ok", "completion_receipt": receipt}
+                ),
+            ),
+            patch.object(agent, "_persist_session") as persist_session,
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch("hermes_cli.plugins.invoke_hook") as invoke_hook,
+        ):
+            result = agent.run_conversation("review every PR")
+
+        assert result["completed"] is True
+        assert result["required_final_tool_delivered"] is True
+        assert result["required_final_tool_receipt"] == receipt
+        assert result["final_response"] == "Committed."
+        serialized_result = json.dumps(result, ensure_ascii=False, default=str)
+        assert "PRIVATE_REPORT_BODY_42" not in serialized_result
+        assert "PRIVATE_GITHUB_BODY_42" not in serialized_result
+        assert "PRIVATE_MODEL_FINAL_PROSE_42" not in serialized_result
+        assert result["last_reasoning"] is None
+        public_commit_message = next(
+            message
+            for message in result["messages"]
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        )
+        public_commit_args = json.loads(
+            public_commit_message["tool_calls"][0]["function"]["arguments"]
+        )
+        assert public_commit_args["report_markdown"]["opaque"] is True
+        assert public_commit_args["report_markdown"]["artifact_ref"] == "report:42"
+        assert (
+            public_commit_args["decisions"][0]["github_body_markdown"]["opaque"]
+            is True
+        )
+        assert result["messages"][-1]["content"] == "Committed."
+
+        persisted_messages = persist_session.call_args.args[0]
+        serialized_persisted = json.dumps(
+            persisted_messages,
+            ensure_ascii=False,
+            default=str,
+        )
+        assert "PRIVATE_REPORT_BODY_42" in serialized_persisted
+        assert "PRIVATE_GITHUB_BODY_42" in serialized_persisted
+        assert "PRIVATE_MODEL_FINAL_PROSE_42" in serialized_persisted
+
+        post_llm_call = next(
+            call
+            for call in invoke_hook.call_args_list
+            if call.args and call.args[0] == "post_llm_call"
+        )
+        assert post_llm_call.kwargs["required_final_tool_receipt"] == receipt
+        assert post_llm_call.kwargs["assistant_response"] == "Committed."
+        serialized_hook_history = json.dumps(
+            post_llm_call.kwargs["conversation_history"],
+            ensure_ascii=False,
+            default=str,
+        )
+        assert "PRIVATE_REPORT_BODY_42" not in serialized_hook_history
+        assert "PRIVATE_GITHUB_BODY_42" not in serialized_hook_history
+        assert "PRIVATE_MODEL_FINAL_PROSE_42" not in serialized_hook_history
+
+    @pytest.mark.parametrize(
+        ("status", "kind", "scope_id"),
+        [
+            ("success", "review_batch_commit", "review-batch:42"),
+            ("ok", "wrong_kind", "review-batch:42"),
+            ("ok", "review_batch_commit", "review-batch:other"),
+        ],
+    )
+    def test_typed_required_final_tool_rejects_inexact_receipt(
+        self,
+        agent,
+        status,
+        kind,
+        scope_id,
+    ):
+        self._setup_agent(agent)
+        agent.tools = _make_tool_defs("rsi_review_submit")
+        agent.valid_tool_names = {"rsi_review_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:42",
+        }
+        agent.required_final_tool_names = ["rsi_review_submit"]
+        agent._required_final_tool_name_set = {"rsi_review_submit"}
+        agent.required_final_tool_max_attempts = 0
+        commit_call = _mock_tool_call(
+            name="rsi_review_submit",
+            arguments="{}",
+            call_id="commit-bad",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=[commit_call]),
+            _mock_response(content="Committed.", finish_reason="stop"),
+        ]
+        tool_result = json.dumps(
+            {
+                "status": status,
+                "completion_receipt": {
+                    "kind": kind,
+                    "scope_id": scope_id,
+                    "receipt_id": "bad-receipt",
+                },
+            }
+        )
+
+        with (
+            patch("run_agent.handle_function_call", return_value=tool_result),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("review every PR")
+
+        assert result["completed"] is False
+        assert result["failed"] is True
+        assert result["termination_reason"] == "required_final_tool_missing"
+        assert "required_final_tool_receipt" not in result
+
+    def test_typed_required_final_tool_requires_current_call_id_lineage(self, agent):
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:42",
+        }
+        agent.required_final_tool_receipt = None
+        agent._required_final_tool_active_call_ids = {"current-call"}
+        receipt_result = json.dumps(
+            {
+                "status": "ok",
+                "completion_receipt": {
+                    "kind": "review_batch_commit",
+                    "scope_id": "review-batch:42",
+                    "receipt_id": "old-receipt",
+                },
+            }
+        )
+        name_mismatch_messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "old-call",
+                        "function": {"name": "rsi_review_submit", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "rsi_review_submit",
+                "tool_call_id": "old-call",
+                "content": receipt_result,
+            },
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "current-call",
+                        "function": {"name": "different_tool", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "rsi_review_submit",
+                "tool_call_id": "current-call",
+                "content": receipt_result,
+            },
+        ]
+
+        assert agent._has_required_final_tool_delivery(name_mismatch_messages) is False
+
+        reused_id_messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "current-call",
+                        "function": {"name": "rsi_review_submit", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "rsi_review_submit",
+                "tool_call_id": "current-call",
+                "content": receipt_result,
+            },
+            {"role": "user", "content": "a later turn"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "current-call",
+                        "function": {"name": "rsi_review_submit", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "rsi_review_submit",
+                "tool_call_id": "current-call",
+                "content": json.dumps({"status": "error"}),
+            },
+        ]
+
+        assert agent._has_required_final_tool_delivery(reused_id_messages) is False
+
+    def test_typed_required_final_tool_contract_initializes_required_name(self):
+        contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:42",
+        }
+        with (
+            patch(
+                "run_agent.get_tool_definitions",
+                return_value=_make_tool_defs("rsi_review_submit"),
+            ),
+            patch("run_agent.check_toolset_requirements", return_value={}),
+            patch("run_agent.OpenAI"),
+        ):
+            typed_agent = AIAgent(
+                api_key="test-key-1234567890",
+                base_url="https://openrouter.ai/api/v1",
+                quiet_mode=True,
+                skip_context_files=True,
+                skip_memory=True,
+                required_final_tool_names=["rsi_slack_message_post"],
+                required_final_tool_contract=contract,
+            )
+
+        assert typed_agent.required_final_tool_contract == contract
+        assert typed_agent.required_final_tool_names == ["rsi_review_submit"]
+
     def test_request_scoped_api_hooks_fire_for_each_api_call(self, agent):
         self._setup_agent(agent)
         tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")

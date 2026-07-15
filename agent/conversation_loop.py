@@ -583,6 +583,11 @@ def run_conversation(
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
     external_tool_pending_payload = None
     required_final_tool_attempts = 0
+    # A typed final-tool receipt is valid only when it descends from a tool
+    # call made during this turn.  Reset both lineage and cached receipt so a
+    # prior session/turn can never satisfy the current obligation.
+    agent._required_final_tool_active_call_ids = set()
+    agent.required_final_tool_receipt = None
 
     def _required_final_tool_missing_result() -> Dict[str, Any]:
         agent._drop_required_final_tool_scaffolding(messages)
@@ -4139,6 +4144,10 @@ def run_conversation(
                 messages.append(assistant_msg)
                 agent._emit_interim_assistant_message(assistant_msg)
 
+                agent._record_required_final_tool_calls(
+                    assistant_message.tool_calls
+                )
+
                 # Close any open streaming display (response box, reasoning
                 # box) before tool execution begins.  Intermediate turns may
                 # have streamed early content that opened the response box;
@@ -4152,6 +4161,11 @@ def run_conversation(
                         pass
 
                 agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+
+                # Capture the receipt before context compression can replace
+                # the concrete assistant/tool exchange with a summary.
+                if getattr(agent, "required_final_tool_contract", None):
+                    agent._find_required_final_tool_receipt(messages)
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision

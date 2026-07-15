@@ -49,8 +49,14 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
         "memory",  # no writes to shared MEMORY.md
         "send_message",  # no cross-platform side effects
         "execute_code",  # children should reason step-by-step, not write scripts
+        "rsi_review_submit",  # only the root coordinator may commit review effects
     ]
 )
+
+# Domain commit tools are root-coordinator capabilities.  Keep this as a
+# disabled-toolset subtraction as well as an enabled-toolset strip so the
+# capability cannot leak through a composite parent toolset.
+DELEGATE_ROOT_ONLY_TOOLSETS = frozenset({"rsi-review"})
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +778,7 @@ def _strip_blocked_tools(toolsets: List[str]) -> List[str]:
         "clarify",
         "memory",
         "code_execution",
-    }
+    } | DELEGATE_ROOT_ONLY_TOOLSETS
     return [t for t in toolsets if t not in blocked_toolset_names]
 
 
@@ -1232,6 +1238,7 @@ def _build_child_agent(
         prefill_messages=getattr(parent_agent, "prefill_messages", None),
         fallback_model=parent_fallback,
         enabled_toolsets=child_toolsets,
+        disabled_toolsets=sorted(DELEGATE_ROOT_ONLY_TOOLSETS),
         quiet_mode=True,
         ephemeral_system_prompt=child_prompt,
         log_prefix=f"[subagent-{task_index}]",

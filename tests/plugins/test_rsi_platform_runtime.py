@@ -1,5 +1,8 @@
-"""Tests for the RSI native workflow runtime plugin."""
+"""Behavior tests for the RSI execution-envelope runtime plugin."""
 
+from __future__ import annotations
+
+import hashlib
 import json
 
 import pytest
@@ -86,3 +89,111 @@ def test_platform_runtime_rejects_mismatched_execution_context(tmp_path, monkeyp
         runtime.post_llm_call("Final reply")
 
     assert not envelope_path.exists()
+
+
+@pytest.fixture()
+def runtime_files(tmp_path, monkeypatch):
+    ids = {
+        "execution_id": "execution-42",
+        "operation_id": "operation-42",
+        "trace_id": "trace-42",
+        "workflow_id": "workflow-42",
+    }
+    context_path = tmp_path / "context.json"
+    envelope_path = tmp_path / "envelope.json"
+    context_path.write_text(
+        json.dumps({**ids, "hermes_session_id": "session-42"}),
+        encoding="utf-8",
+    )
+    for key, value in ids.items():
+        monkeypatch.setenv(f"RSI_{key.upper()}", value)
+    monkeypatch.setenv("RSI_RUNTIME_CONTEXT_PATH", str(context_path))
+    monkeypatch.setenv("RSI_RUNTIME_ENVELOPE_PATH", str(envelope_path))
+    runtime._STATE_BY_EXECUTION.clear()
+    yield envelope_path
+    runtime._STATE_BY_EXECUTION.clear()
+
+
+def test_capabilities_advertise_typed_completion_receipts():
+    payload = json.loads(runtime._capabilities_handler())
+
+    assert payload["capabilities"]["typed_completion_receipts_supported"] is True
+
+
+def test_review_commit_receipt_and_opaque_bodies_are_enveloped(runtime_files):
+    report = "# Review\n\nUnicode: λ\nsecret-like: sk-example-should-never-leak"
+    github_body = "Blocking finding: do not serialize this authored body."
+    model_final_prose = "# Model review\n\nDo not serialize model final prose."
+    report_sha = hashlib.sha256(report.encode("utf-8")).hexdigest()
+    github_sha = hashlib.sha256(github_body.encode("utf-8")).hexdigest()
+    receipt = {
+        "kind": "review_batch_commit",
+        "scope_id": "review-batch:42",
+        "receipt_id": "receipt-42",
+        "report_artifact_id": "prreviewreport:42",
+        "report_sha256": report_sha,
+    }
+
+    runtime.post_tool_call(
+        tool_name="rsi_review_submit",
+        tool_call_id="commit-call-42",
+        args={
+            "batch_version": 1,
+            "report_markdown": report,
+            "decisions": [
+                {
+                    "target_id": "target-1",
+                    "github_body_markdown": github_body,
+                }
+            ],
+        },
+        result=json.dumps({"status": "ok", "completion_receipt": receipt}),
+        duration_ms=17,
+    )
+    runtime.post_llm_call(
+        model_final_prose,
+        required_final_tool_receipt=receipt,
+    )
+
+    raw_envelope = runtime_files.read_text(encoding="utf-8")
+    assert "sk-example-should-never-leak" not in raw_envelope
+    assert github_body not in raw_envelope
+    assert "Do not serialize model final prose." not in raw_envelope
+
+    envelope = json.loads(raw_envelope)
+    assert envelope["final_response"] == "Committed."
+    assert envelope["required_final_tool_receipt"] == receipt
+    assert envelope["completion"]["required_final_tool_receipt"] == receipt
+    assert envelope["completion_receipt"] == receipt
+    assert envelope["completion_receipts"] == [
+        {
+            "tool_name": "rsi_review_submit",
+            "tool_call_id": "commit-call-42",
+            "receipt": receipt,
+        }
+    ]
+
+    args = envelope["ledger_events"][0]["payload"]["args"]
+    assert args["report_markdown"] == {
+        "opaque": True,
+        "byte_count": len(report.encode("utf-8")),
+        "sha256": report_sha,
+        "media_type": "text/markdown",
+        "artifact_ref": "prreviewreport:42",
+    }
+    assert args["decisions"][0]["github_body_markdown"] == {
+        "opaque": True,
+        "byte_count": len(github_body.encode("utf-8")),
+        "sha256": github_sha,
+        "media_type": "text/markdown",
+    }
+    assert envelope["artifacts"] == [
+        {
+            "kind": "report",
+            "artifact_id": "prreviewreport:42",
+            "artifact_ref": "prreviewreport:42",
+            "media_type": "text/markdown",
+            "share_status": "platform_managed",
+            "sha256": report_sha,
+        }
+    ]

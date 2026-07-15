@@ -8,6 +8,8 @@ import re
 import time
 from typing import Any
 
+from agent.required_final_tool import TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
+
 
 PLUGIN_NAME = "rsi_platform_runtime"
 PLUGIN_VERSION = "0.1.0"
@@ -16,6 +18,7 @@ CAPABILITIES = {
     "execution_scoped_context_supported": True,
     "execution_envelope_v1_producer": True,
     "atomic_envelope_writer": True,
+    "typed_completion_receipts_supported": True,
 }
 
 _STATE_BY_EXECUTION: dict[str, dict[str, Any]] = {}
@@ -84,6 +87,70 @@ def _redact(value: Any) -> Any:
     if isinstance(value, list):
         return [_redact(item) for item in value]
     return value
+
+
+def _is_review_commit_tool(tool_name: str) -> bool:
+    normalized = _string(tool_name).lower()
+    return normalized in {
+        "rsi_review_submit",
+        "rsi_workflow_submit_review_batch",
+    } or normalized.endswith(".submit_review_batch")
+
+
+def _opaque_markdown_summary(value: Any, *, artifact_ref: str = "") -> dict[str, Any]:
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+    else:
+        encoded = json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    summary: dict[str, Any] = {
+        "opaque": True,
+        "byte_count": len(encoded),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "media_type": "text/markdown",
+    }
+    if artifact_ref:
+        summary["artifact_ref"] = artifact_ref
+    return summary
+
+
+def _redact_review_payload(
+    value: Any,
+    *,
+    artifact_ref: str = "",
+) -> Any:
+    """Replace authored report/review bodies with content-addressed facts."""
+    if isinstance(value, list):
+        return [
+            _redact_review_payload(item, artifact_ref=artifact_ref)
+            for item in value
+        ]
+    if not isinstance(value, dict):
+        return _redact(value)
+    redacted: dict[str, Any] = {}
+    for key, item in value.items():
+        key_text = str(key)
+        lowered = key_text.lower()
+        if lowered in {
+            "report_markdown",
+            "github_body_markdown",
+            "report_body",
+            "review_body",
+        } or lowered.endswith("_body_markdown"):
+            redacted[key_text] = _opaque_markdown_summary(
+                item,
+                artifact_ref=artifact_ref if lowered == "report_markdown" else "",
+            )
+        else:
+            redacted[key_text] = _redact_review_payload(
+                item,
+                artifact_ref=artifact_ref,
+            )
+    return redacted
 
 
 def _runtime_path(env_name: str) -> Path:
@@ -161,6 +228,7 @@ def _state() -> dict[str, Any]:
             "ledger_events": [],
             "artifacts": [],
             "deliveries": [],
+            "completion_receipts": [],
         },
     )
     if "context" not in state:
@@ -236,11 +304,80 @@ def _artifact_from_tool_result(tool_name: str, result: Any) -> dict[str, Any] | 
     }
 
 
+def _completion_receipt_from_tool_result(
+    tool_name: str,
+    result: Any,
+    tool_call_id: str,
+) -> dict[str, Any] | None:
+    parsed = _parse_json_maybe(result)
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+        return None
+    receipt = parsed.get("completion_receipt")
+    if not isinstance(receipt, dict):
+        return None
+    if not _string(receipt.get("kind")) or not _string(receipt.get("scope_id")):
+        return None
+    return {
+        "tool_name": tool_name,
+        "tool_call_id": tool_call_id,
+        "receipt": dict(receipt),
+    }
+
+
+def _artifact_from_completion_receipt(
+    receipt_record: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not receipt_record:
+        return None
+    receipt = _json_object(receipt_record.get("receipt"))
+    artifact_id = _string(
+        receipt.get("report_artifact_id") or receipt.get("artifact_id")
+    )
+    if not artifact_id:
+        return None
+    is_report = bool(receipt.get("report_artifact_id"))
+    sha256 = _string(receipt.get("report_sha256") or receipt.get("sha256"))
+    artifact: dict[str, Any] = {
+        "kind": "report" if is_report else "artifact",
+        "artifact_id": artifact_id,
+        "artifact_ref": artifact_id,
+        "media_type": _string(receipt.get("media_type"))
+        or ("text/markdown" if is_report else "application/octet-stream"),
+        "share_status": "platform_managed",
+    }
+    if sha256:
+        artifact["sha256"] = sha256
+    return artifact
+
+
 def post_tool_call(tool_name: str = "", args: dict[str, Any] | None = None, result: Any = None, tool_call_id: str = "", duration_ms: Any = None, **_kwargs) -> None:
     state = _state()
     safe_args = args if isinstance(args, dict) else {}
     parsed_result = _parse_json_maybe(result)
-    event = _tool_call_event(tool_name, safe_args, parsed_result, tool_call_id, duration_ms)
+    receipt_record = _completion_receipt_from_tool_result(
+        tool_name,
+        parsed_result,
+        tool_call_id,
+    )
+    receipt_artifact = _artifact_from_completion_receipt(receipt_record)
+    artifact_ref = _string((receipt_artifact or {}).get("artifact_ref"))
+    ledger_args = (
+        _redact_review_payload(safe_args, artifact_ref=artifact_ref)
+        if _is_review_commit_tool(tool_name)
+        else safe_args
+    )
+    ledger_result = (
+        _redact_review_payload(parsed_result, artifact_ref=artifact_ref)
+        if _is_review_commit_tool(tool_name)
+        else parsed_result
+    )
+    event = _tool_call_event(
+        tool_name,
+        ledger_args,
+        ledger_result,
+        tool_call_id,
+        duration_ms,
+    )
     event["sequence"] = len(state["ledger_events"]) + 1
     state["ledger_events"].append(event)
     delivery = _delivery_from_tool_result(tool_name, safe_args, parsed_result, tool_call_id)
@@ -249,6 +386,19 @@ def post_tool_call(tool_name: str = "", args: dict[str, Any] | None = None, resu
     artifact = _artifact_from_tool_result(tool_name, parsed_result)
     if artifact:
         state["artifacts"].append(artifact)
+    if receipt_record:
+        receipt_id = _string(receipt_record["receipt"].get("receipt_id"))
+        if not any(
+            _string(item.get("receipt", {}).get("receipt_id")) == receipt_id
+            and receipt_id
+            for item in state["completion_receipts"]
+        ):
+            state["completion_receipts"].append(receipt_record)
+    if receipt_artifact and not any(
+        item.get("artifact_ref") == receipt_artifact["artifact_ref"]
+        for item in state["artifacts"]
+    ):
+        state["artifacts"].append(receipt_artifact)
 
 
 def _phase_runs(state: dict[str, Any], completion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -273,6 +423,9 @@ def _write_envelope(final_response: str) -> None:
         "partial": False,
         "max_iterations_reached": False,
     }
+    verified_receipt = state.get("required_final_tool_receipt")
+    if isinstance(verified_receipt, dict):
+        completion["required_final_tool_receipt"] = dict(verified_receipt)
     envelope = {
         "contract_version": CONTRACT_VERSION,
         "producer": PLUGIN_NAME,
@@ -291,22 +444,52 @@ def _write_envelope(final_response: str) -> None:
         "ledger_events": list(state["ledger_events"]),
         "artifacts": list(state["artifacts"]),
         "deliveries": list(state["deliveries"]),
+        "completion_receipts": list(state["completion_receipts"]),
         "completion": completion,
         "final_response": str(final_response or ""),
     }
+    if state["completion_receipts"]:
+        envelope["completion_receipt"] = dict(
+            state["completion_receipts"][-1]["receipt"]
+        )
+    if isinstance(verified_receipt, dict):
+        envelope["required_final_tool_receipt"] = dict(verified_receipt)
     _atomic_write_json(envelope_path, envelope)
 
 
-def post_llm_call(assistant_response: str = "", **_kwargs) -> None:
+def post_llm_call(
+    assistant_response: str = "",
+    required_final_tool_receipt: dict[str, Any] | None = None,
+    **_kwargs,
+) -> None:
+    if isinstance(required_final_tool_receipt, dict):
+        _state()["required_final_tool_receipt"] = dict(
+            required_final_tool_receipt
+        )
+        assistant_response = TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
     _write_envelope(assistant_response)
 
 
-def on_session_end(completed: bool = False, **_kwargs) -> None:
+def on_session_end(
+    completed: bool = False,
+    required_final_tool_receipt: dict[str, Any] | None = None,
+    **_kwargs,
+) -> None:
     if not completed:
         return
+    if isinstance(required_final_tool_receipt, dict):
+        _state()["required_final_tool_receipt"] = dict(
+            required_final_tool_receipt
+        )
     envelope_path_raw = os.getenv("RSI_RUNTIME_ENVELOPE_PATH", "").strip()
     if envelope_path_raw and not Path(envelope_path_raw).expanduser().exists():
-        _write_envelope("")
+        state = _state()
+        fallback_response = (
+            TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
+            if isinstance(state.get("required_final_tool_receipt"), dict)
+            else ""
+        )
+        _write_envelope(fallback_response)
 
 
 def _capabilities_handler(_args=None, **_kwargs) -> str:

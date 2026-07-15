@@ -2376,6 +2376,7 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
             delegate_task(goal="test", role="orchestrator", parent_agent=parent)
             kwargs = MockAgent.call_args[1]
             self.assertIn("delegation", kwargs["enabled_toolsets"])
+            self.assertIn("rsi-review", kwargs["disabled_toolsets"])
             self.assertEqual(mock_child._delegate_role, "orchestrator")
 
     @patch("tools.delegate_tool._resolve_delegation_credentials")
