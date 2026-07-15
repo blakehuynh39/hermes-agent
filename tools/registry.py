@@ -398,6 +398,11 @@ class ToolRegistry:
         * All exceptions are caught and returned as ``{"error": "..."}``
           for consistent error format.
         """
+        # Internal trust marker used by the typed final-tool boundary.  Never
+        # forward it to a tool handler: handlers retain their existing kwargs
+        # contract, while the registry can keep an exception from echoing
+        # model-authored commit bytes into logs or the repair transcript.
+        trusted_final_tool = bool(kwargs.pop("_trusted_final_tool", False))
         entry = self.get_entry(name)
         if not entry:
             return json.dumps({"error": f"Unknown tool: {name}"})
@@ -413,6 +418,20 @@ class ToolRegistry:
                     raise
             except ImportError:
                 pass
+            if trusted_final_tool:
+                logger.error(
+                    "Trusted final tool %s dispatch failed (%s)",
+                    name,
+                    type(e).__name__,
+                )
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "error": "Typed final tool execution failed",
+                        "error_type": type(e).__name__,
+                    },
+                    ensure_ascii=False,
+                )
             logger.exception("Tool %s dispatch error: %s", name, e)
             # Route through the sanitizer so framing tokens / CDATA / fences
             # in exception strings don't reach the model as structural noise.

@@ -50,13 +50,14 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
         "send_message",  # no cross-platform side effects
         "execute_code",  # children should reason step-by-step, not write scripts
         "rsi_review_submit",  # only the root coordinator may commit review effects
+        "rsi_workflow_submit",  # only the root coordinator may commit workflow outcomes
     ]
 )
 
 # Domain commit tools are root-coordinator capabilities.  Keep this as a
 # disabled-toolset subtraction as well as an enabled-toolset strip so the
 # capability cannot leak through a composite parent toolset.
-DELEGATE_ROOT_ONLY_TOOLSETS = frozenset({"rsi-review"})
+DELEGATE_ROOT_ONLY_TOOLSETS = frozenset({"rsi-response", "rsi-review"})
 
 
 # ---------------------------------------------------------------------------

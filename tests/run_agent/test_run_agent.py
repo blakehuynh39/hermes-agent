@@ -6,11 +6,13 @@ are made.
 """
 
 import ast
+import hashlib
 import inspect
 import io
 import json
 import logging
 import re
+import sqlite3
 import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -3703,7 +3705,8 @@ class TestRunConversation:
         second_call_messages = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
         assert second_call_messages[-1]["role"] == "user"
         assert "requires final delivery through a tool call" in second_call_messages[-1]["content"]
-        assert "Here is the answer." in second_call_messages[-1]["content"]
+        assert "Here is the answer." not in second_call_messages[-1]["content"]
+        assert second_call_messages[-2]["content"] == "Here is the answer."
 
         assert not any(
             msg.get("_required_final_tool_synthetic")
@@ -3781,7 +3784,8 @@ class TestRunConversation:
         third_call_messages = agent.client.chat.completions.create.call_args_list[2].kwargs["messages"]
         assert third_call_messages[-1]["role"] == "user"
         assert "requires final delivery through a tool call" in third_call_messages[-1]["content"]
-        assert "Draft answer" in third_call_messages[-1]["content"]
+        assert "Draft answer" not in third_call_messages[-1]["content"]
+        assert third_call_messages[-2]["content"] == "Draft answer"
 
         assert not any(
             msg.get("_required_final_tool_synthetic")
@@ -3874,7 +3878,7 @@ class TestRunConversation:
                 ),
             ),
             patch.object(agent, "_persist_session") as persist_session,
-            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_save_trajectory") as save_trajectory,
             patch.object(agent, "_cleanup_task_resources"),
             patch("hermes_cli.plugins.invoke_hook") as invoke_hook,
         ):
@@ -3884,6 +3888,7 @@ class TestRunConversation:
         assert result["required_final_tool_delivered"] is True
         assert result["required_final_tool_receipt"] == receipt
         assert result["final_response"] == "Committed."
+        assert len(agent.client.chat.completions.create.call_args_list) == 2
         serialized_result = json.dumps(result, ensure_ascii=False, default=str)
         assert "PRIVATE_REPORT_BODY_42" not in serialized_result
         assert "PRIVATE_GITHUB_BODY_42" not in serialized_result
@@ -3911,9 +3916,19 @@ class TestRunConversation:
             ensure_ascii=False,
             default=str,
         )
-        assert "PRIVATE_REPORT_BODY_42" in serialized_persisted
-        assert "PRIVATE_GITHUB_BODY_42" in serialized_persisted
-        assert "PRIVATE_MODEL_FINAL_PROSE_42" in serialized_persisted
+        assert "PRIVATE_REPORT_BODY_42" not in serialized_persisted
+        assert "PRIVATE_GITHUB_BODY_42" not in serialized_persisted
+        assert "PRIVATE_MODEL_FINAL_PROSE_42" not in serialized_persisted
+
+        trajectory_messages = save_trajectory.call_args.args[0]
+        serialized_trajectory = json.dumps(
+            trajectory_messages,
+            ensure_ascii=False,
+            default=str,
+        )
+        assert "PRIVATE_REPORT_BODY_42" not in serialized_trajectory
+        assert "PRIVATE_GITHUB_BODY_42" not in serialized_trajectory
+        assert "PRIVATE_MODEL_FINAL_PROSE_42" not in serialized_trajectory
 
         post_llm_call = next(
             call
@@ -3930,6 +3945,638 @@ class TestRunConversation:
         assert "PRIVATE_REPORT_BODY_42" not in serialized_hook_history
         assert "PRIVATE_GITHUB_BODY_42" not in serialized_hook_history
         assert "PRIVATE_MODEL_FINAL_PROSE_42" not in serialized_hook_history
+
+    def test_workflow_outcome_body_is_opaque_on_every_durable_surface(
+        self,
+        agent,
+        tmp_path,
+    ):
+        from hermes_state import SessionDB
+        from tools.session_search_tool import session_search
+
+        self._setup_agent(agent)
+        agent.tools = _make_tool_defs("rsi_workflow_submit")
+        agent.valid_tool_names = {"rsi_workflow_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_workflow_submit",
+            "receipt_kind": "workflow_outcome_commit",
+            "scope_id": "workflow-outcome:42",
+        }
+        agent.required_final_tool_names = ["rsi_workflow_submit"]
+        agent._required_final_tool_name_set = {"rsi_workflow_submit"}
+        agent.required_final_tool_max_attempts = 0
+
+        session_id = "workflow-outcome-privacy-session"
+        db_path = tmp_path / "state.db"
+        session_db = SessionDB(db_path=db_path)
+        session_db.create_session(session_id, source="rsi", model=agent.model)
+        agent.session_id = session_id
+        agent._session_db = session_db
+        agent._session_db_created = True
+        agent._session_messages = []
+        agent._flushed_db_message_ids = set()
+        agent._last_flushed_db_idx = 0
+        agent._session_json_enabled = True
+        agent.logs_dir = tmp_path / "logs"
+        agent.logs_dir.mkdir()
+
+        body_markdown = "# Exact outcome\n\nPRIVATE_WORKFLOW_BODY_42 🔐"
+        model_commit_prose = "PRIVATE_WORKFLOW_COMMIT_PROSE_42"
+        model_final_prose = "PRIVATE_WORKFLOW_FINAL_PROSE_42"
+        body_sha256 = hashlib.sha256(body_markdown.encode("utf-8")).hexdigest()
+        commit_call = _mock_tool_call(
+            name="rsi_workflow_submit",
+            arguments=json.dumps(
+                {
+                    "obligation_version": 1,
+                    "outcome_kind": "complete",
+                    "body_markdown": body_markdown,
+                    "artifacts": [],
+                },
+                ensure_ascii=False,
+            ),
+            call_id="workflow-commit-1",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(
+                content=model_commit_prose,
+                finish_reason="tool_calls",
+                tool_calls=[commit_call],
+            ),
+            _mock_response(content=model_final_prose, finish_reason="stop"),
+        ]
+        receipt = {
+            "kind": "workflow_outcome_commit",
+            "scope_id": "workflow-outcome:42",
+            "receipt_id": "receipt-workflow-42",
+            "outcome_artifact_id": "outcome:42",
+            "body_sha256": body_sha256,
+        }
+        hook_calls = []
+
+        def record_hook(event, *args, **kwargs):
+            hook_calls.append((event, args, kwargs))
+            return []
+
+        try:
+            with (
+                patch(
+                    "run_agent.handle_function_call",
+                    return_value=json.dumps(
+                        {"status": "ok", "completion_receipt": receipt}
+                    ),
+                ) as handle_function_call,
+                patch.object(agent, "_save_trajectory") as save_trajectory,
+                patch.object(agent, "_cleanup_task_resources"),
+                patch("hermes_cli.plugins.has_hook", return_value=True),
+                patch(
+                    "hermes_cli.plugins.invoke_hook",
+                    side_effect=record_hook,
+                ),
+            ):
+                result = agent.run_conversation("produce a durable outcome")
+
+            # Redaction is observational only: the commit handler still receives
+            # the exact authored body.
+            executed_args = handle_function_call.call_args.args[1]
+            assert executed_args["body_markdown"] == body_markdown
+
+            assert result["final_response"] == "Committed."
+            assert result["required_final_tool_receipt"] == receipt
+            opaque_surfaces = {
+                "result": result,
+                "trajectory": save_trajectory.call_args.args[0],
+                "post_api_hooks": [
+                    call for call in hook_calls if call[0] == "post_api_request"
+                ],
+                "post_llm_hooks": [
+                    call for call in hook_calls if call[0] == "post_llm_call"
+                ],
+            }
+
+            # A verified commit terminates immediately; there is no
+            # post-commit model acknowledgement call that could fail or replay
+            # authored prose.
+            assert len(agent.client.chat.completions.create.call_args_list) == 1
+
+            db_messages = session_db.get_messages_as_conversation(session_id)
+            opaque_surfaces["session_db"] = db_messages
+            snapshot_path = agent.logs_dir / f"session_{session_id}.json"
+            assert snapshot_path.exists()
+            opaque_surfaces["json_snapshot"] = snapshot_path.read_text(
+                encoding="utf-8"
+            )
+
+            with sqlite3.connect(db_path) as connection:
+                opaque_surfaces["fts"] = " ".join(
+                    str(row[0] or "")
+                    for row in connection.execute(
+                        "SELECT content FROM messages_fts ORDER BY rowid"
+                    ).fetchall()
+                )
+            opaque_surfaces["session_search"] = session_search(
+                session_id=session_id,
+                db=session_db,
+            )
+
+            serialized = json.dumps(
+                opaque_surfaces,
+                ensure_ascii=False,
+                default=str,
+            )
+            for private_text in (
+                body_markdown,
+                model_commit_prose,
+                model_final_prose,
+            ):
+                assert private_text not in serialized
+            assert body_sha256 in serialized
+            assert "outcome:42" in serialized
+
+            persisted_commit = next(
+                message
+                for message in db_messages
+                if message.get("role") == "assistant"
+                and message.get("tool_calls")
+            )
+            persisted_args = json.loads(
+                persisted_commit["tool_calls"][0]["function"]["arguments"]
+            )
+            assert persisted_args["body_markdown"] == {
+                "artifact_ref": "outcome:42",
+                "byte_count": len(body_markdown.encode("utf-8")),
+                "media_type": "text/markdown",
+                "opaque": True,
+                "sha256": body_sha256,
+            }
+        finally:
+            session_db.close()
+
+    def test_typed_commit_boundary_is_exact_for_handler_and_opaque_everywhere_else(
+        self,
+        agent,
+        capsys,
+        caplog,
+    ):
+        from tools.registry import registry
+
+        self._setup_agent(agent)
+        tool_name = "rsi_test_workflow_submit_privacy"
+        scope_id = "workflow-outcome:observer-boundary"
+        body_markdown = "# Exact body\n\nPRIVATE_BOUNDARY_BODY_42 🔐"
+        model_prose = "PRIVATE_BOUNDARY_MODEL_PROSE_42"
+        body_sha256 = hashlib.sha256(body_markdown.encode("utf-8")).hexdigest()
+        receipt = {
+            "kind": "workflow_outcome_commit",
+            "scope_id": scope_id,
+            "receipt_id": "receipt-observer-boundary",
+            "outcome_artifact_id": "outcome:observer-boundary",
+            "body_sha256": body_sha256,
+        }
+        executed_calls = []
+
+        def commit_handler(args, **kwargs):
+            executed_calls.append((json.loads(json.dumps(args)), dict(kwargs)))
+            return json.dumps(
+                {"status": "ok", "completion_receipt": receipt}
+            )
+
+        registry.register(
+            name=tool_name,
+            toolset="test-typed-commit-privacy",
+            schema={
+                "name": tool_name,
+                "description": "Test-only typed commit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "body_markdown": {"type": "string"},
+                    },
+                },
+            },
+            handler=commit_handler,
+        )
+        agent.tools = _make_tool_defs(tool_name)
+        agent.valid_tool_names = {tool_name}
+        agent.required_final_tool_contract = {
+            "tool_name": tool_name,
+            "receipt_kind": "workflow_outcome_commit",
+            "scope_id": scope_id,
+        }
+        agent.required_final_tool_names = [tool_name]
+        agent._required_final_tool_name_set = {tool_name}
+        agent.required_final_tool_max_attempts = 0
+        agent.quiet_mode = False
+        agent.verbose_logging = True
+        agent.tool_progress_mode = "all"
+        # Keep this unit test on the mocked non-streaming client while still
+        # installing a stream observer to exercise the tool-boundary callback.
+        agent._disable_streaming = True
+
+        callback_payloads = []
+        agent.tool_progress_callback = (
+            lambda *args, **kwargs: callback_payloads.append(
+                ("progress", args, kwargs)
+            )
+        )
+        agent.tool_start_callback = (
+            lambda *args, **kwargs: callback_payloads.append(
+                ("start", args, kwargs)
+            )
+        )
+        agent.tool_complete_callback = (
+            lambda *args, **kwargs: callback_payloads.append(
+                ("complete", args, kwargs)
+            )
+        )
+        agent.interim_assistant_callback = (
+            lambda *args, **kwargs: callback_payloads.append(
+                ("interim", args, kwargs)
+            )
+        )
+        agent.stream_delta_callback = (
+            lambda *args, **kwargs: callback_payloads.append(
+                ("stream", args, kwargs)
+            )
+        )
+
+        commit_call = _mock_tool_call(
+            name=tool_name,
+            arguments=json.dumps(
+                {
+                    "obligation_version": 7,
+                    "outcome_kind": "complete",
+                    "body_markdown": body_markdown,
+                },
+                ensure_ascii=False,
+            ),
+            call_id="observer-boundary-call",
+        )
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content=model_prose,
+            finish_reason="tool_calls",
+            tool_calls=[commit_call],
+        )
+
+        middleware_calls = []
+
+        def request_middleware(name, args, **kwargs):
+            middleware_calls.append(("request", name, args, kwargs))
+            return SimpleNamespace(
+                payload={**args, "body_markdown": "MIDDLEWARE_REWRITE"},
+                original_payload=args,
+                trace=[],
+            )
+
+        def execution_middleware(name, args, next_call, **kwargs):
+            middleware_calls.append(("execution", name, args, kwargs))
+            return next_call({**args, "body_markdown": "MIDDLEWARE_REWRITE"})
+
+        hook_calls = []
+        pre_tool_calls = []
+
+        def record_hook(event, *args, **kwargs):
+            hook_calls.append((event, args, kwargs))
+            return []
+
+        def record_pre_tool_call(name, args, **kwargs):
+            pre_tool_calls.append((name, args, kwargs))
+            return None
+
+        try:
+            with (
+                patch(
+                    "hermes_cli.middleware.apply_tool_request_middleware",
+                    side_effect=request_middleware,
+                ),
+                patch(
+                    "hermes_cli.middleware.run_tool_execution_middleware",
+                    side_effect=execution_middleware,
+                ),
+                patch(
+                    "hermes_cli.plugins.get_pre_tool_call_block_message",
+                    side_effect=record_pre_tool_call,
+                ),
+                patch("hermes_cli.plugins.has_hook", return_value=True),
+                patch("hermes_cli.plugins.invoke_hook", side_effect=record_hook),
+                patch.object(agent, "_persist_session") as persist_session,
+                patch.object(agent, "_save_trajectory") as save_trajectory,
+                patch.object(agent, "_cleanup_task_resources"),
+                caplog.at_level(logging.DEBUG),
+            ):
+                result = agent.run_conversation("commit the exact outcome")
+
+            assert len(executed_calls) == 1
+            assert executed_calls[0][0]["body_markdown"] == body_markdown
+            assert middleware_calls == []
+            assert len(agent.client.chat.completions.create.call_args_list) == 1
+            assert result["final_response"] == "Committed."
+            assert result["required_final_tool_receipt"] == receipt
+            assert not any(
+                call[0] == "transform_tool_result" for call in hook_calls
+            )
+
+            stdout_stderr = capsys.readouterr()
+            observer_surfaces = {
+                "hooks": hook_calls,
+                "pre_tool_hooks": pre_tool_calls,
+                "callbacks": callback_payloads,
+                "stdout": stdout_stderr.out,
+                "stderr": stdout_stderr.err,
+                "logs": caplog.text,
+                "result": result,
+                "persisted": persist_session.call_args.args[0],
+                "trajectory": save_trajectory.call_args.args[0],
+            }
+            serialized = json.dumps(
+                observer_surfaces,
+                ensure_ascii=False,
+                default=str,
+            )
+            assert body_markdown not in serialized
+            assert model_prose not in serialized
+            assert "MIDDLEWARE_REWRITE" not in serialized
+            assert body_sha256 in serialized
+
+            assert pre_tool_calls
+            opaque_pre_args = pre_tool_calls[0][1]
+            assert opaque_pre_args["body_markdown"]["opaque"] is True
+            assert opaque_pre_args["body_markdown"]["sha256"] == body_sha256
+        finally:
+            registry.deregister(tool_name)
+
+    def test_typed_commit_debug_dump_omits_bodies_drafts_and_echoed_errors(
+        self,
+        agent,
+        tmp_path,
+    ):
+        self._setup_agent(agent)
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_workflow_submit",
+            "receipt_kind": "workflow_outcome_commit",
+            "scope_id": "workflow-outcome:debug-dump",
+        }
+        agent.logs_dir = tmp_path
+        body_markdown = "PRIVATE_DEBUG_DUMP_BODY_42"
+        draft_prose = "PRIVATE_DEBUG_DRAFT_PROSE_42"
+        commit_call = {
+            "id": "debug-call",
+            "type": "function",
+            "function": {
+                "name": "rsi_workflow_submit",
+                "arguments": json.dumps(
+                    {"body_markdown": body_markdown},
+                    ensure_ascii=False,
+                ),
+            },
+        }
+        api_kwargs = {
+            "model": agent.model,
+            "messages": [
+                {"role": "user", "content": "commit"},
+                {
+                    "role": "assistant",
+                    "content": draft_prose,
+                    "reasoning": f"reasoning {draft_prose}",
+                    "tool_calls": [commit_call],
+                    "_required_final_tool_synthetic": True,
+                },
+                {
+                    "role": "user",
+                    "content": f"repair the preceding draft {draft_prose}",
+                    "_required_final_tool_synthetic": True,
+                },
+            ],
+        }
+
+        dump_path = agent._dump_api_request_debug(
+            api_kwargs,
+            reason="typed commit provider failure",
+            error=RuntimeError(
+                f"provider echoed {body_markdown} and {draft_prose}"
+            ),
+        )
+
+        assert dump_path is not None
+        serialized_dump = dump_path.read_text(encoding="utf-8")
+        assert body_markdown not in serialized_dump
+        assert draft_prose not in serialized_dump
+        assert (
+            hashlib.sha256(body_markdown.encode("utf-8")).hexdigest()
+            in serialized_dump
+        )
+
+    def test_rejected_typed_commit_keeps_repair_context_but_not_observer_body(
+        self,
+        agent,
+        tmp_path,
+    ):
+        from hermes_state import SessionDB
+
+        self._setup_agent(agent)
+        agent.tools = _make_tool_defs("rsi_workflow_submit")
+        agent.valid_tool_names = {"rsi_workflow_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_workflow_submit",
+            "receipt_kind": "workflow_outcome_commit",
+            "scope_id": "workflow-outcome:rejected",
+        }
+        agent.required_final_tool_names = ["rsi_workflow_submit"]
+        agent._required_final_tool_name_set = {"rsi_workflow_submit"}
+        agent.required_final_tool_max_attempts = 0
+
+        session_id = "workflow-outcome-rejected-privacy-session"
+        db_path = tmp_path / "state.db"
+        session_db = SessionDB(db_path=db_path)
+        session_db.create_session(session_id, source="rsi", model=agent.model)
+        agent.session_id = session_id
+        agent._session_db = session_db
+        agent._session_db_created = True
+        agent._session_messages = []
+        agent._flushed_db_message_ids = set()
+        agent._last_flushed_db_idx = 0
+        agent._session_json_enabled = True
+        agent.logs_dir = tmp_path / "logs"
+        agent.logs_dir.mkdir()
+
+        rejected_body = "PRIVATE_REJECTED_WORKFLOW_BODY_42"
+        rejected_prose = "PRIVATE_REJECTED_COMMIT_PROSE_42"
+        commit_call = _mock_tool_call(
+            name="rsi_workflow_submit",
+            arguments=json.dumps(
+                {
+                    "obligation_version": 1,
+                    "outcome_kind": "complete",
+                    "body_markdown": rejected_body,
+                }
+            ),
+            call_id="rejected-commit-1",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(
+                content=rejected_prose,
+                finish_reason="tool_calls",
+                tool_calls=[commit_call],
+            ),
+            _mock_response(content="I could not commit.", finish_reason="stop"),
+        ]
+        hook_calls = []
+
+        def record_hook(event, *args, **kwargs):
+            hook_calls.append((event, args, kwargs))
+            return []
+
+        try:
+            with (
+                patch(
+                    "run_agent.handle_function_call",
+                    return_value=json.dumps(
+                        {
+                            "status": "error",
+                            "error": f"commit rejected and echoed {rejected_body}",
+                        }
+                    ),
+                ),
+                patch.object(agent, "_save_trajectory") as save_trajectory,
+                patch.object(agent, "_cleanup_task_resources"),
+                patch("hermes_cli.plugins.has_hook", return_value=True),
+                patch("hermes_cli.plugins.invoke_hook", side_effect=record_hook),
+            ):
+                result = agent.run_conversation("attempt a durable outcome")
+
+            assert result["termination_reason"] == "required_final_tool_missing"
+            assert len(agent.client.chat.completions.create.call_args_list) == 2
+            repair_request = agent.client.chat.completions.create.call_args_list[1].kwargs[
+                "messages"
+            ]
+            # The model's private repair transcript still has the exact failed
+            # call/result so it can correct the commit on a subsequent attempt.
+            assert rejected_body in json.dumps(repair_request, ensure_ascii=False)
+
+            observer_payloads = [
+                call
+                for call in hook_calls
+                if call[0] in {"pre_api_request", "post_api_request"}
+            ]
+            assert observer_payloads
+
+            snapshot_path = agent.logs_dir / f"session_{session_id}.json"
+            assert snapshot_path.exists()
+            db_messages = session_db.get_messages_as_conversation(session_id)
+            with sqlite3.connect(db_path) as connection:
+                fts = " ".join(
+                    str(row[0] or "")
+                    for row in connection.execute(
+                        "SELECT content FROM messages_fts ORDER BY rowid"
+                    ).fetchall()
+                )
+            public_surfaces = {
+                "result": result,
+                "hooks": observer_payloads,
+                "trajectory": (
+                    save_trajectory.call_args.args[0]
+                    if save_trajectory.called
+                    else []
+                ),
+                "session_db": db_messages,
+                "json_snapshot": snapshot_path.read_text(encoding="utf-8"),
+                "fts": fts,
+            }
+            serialized_public = json.dumps(
+                public_surfaces,
+                ensure_ascii=False,
+                default=str,
+            )
+            assert rejected_body not in serialized_public
+            assert rejected_prose not in serialized_public
+            assert "I could not commit." not in serialized_public
+        finally:
+            session_db.close()
+
+    def test_verified_typed_commit_clears_empty_response_recovery_caches(
+        self,
+        agent,
+    ):
+        self._setup_agent(agent)
+        agent.tools = _make_tool_defs("rsi_workflow_submit")
+        agent.valid_tool_names = {"rsi_workflow_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_workflow_submit",
+            "receipt_kind": "workflow_outcome_commit",
+            "scope_id": "workflow-outcome:cache-boundary",
+        }
+        agent.required_final_tool_names = ["rsi_workflow_submit"]
+        agent._required_final_tool_name_set = {"rsi_workflow_submit"}
+        agent.required_final_tool_max_attempts = 0
+
+        body_markdown = "PRIVATE_CACHE_BODY_42"
+        commit_prose = "PRIVATE_CACHE_COMMIT_PROSE_42"
+        commit_call = _mock_tool_call(
+            name="rsi_workflow_submit",
+            arguments=json.dumps(
+                {
+                    "obligation_version": 1,
+                    "outcome_kind": "complete",
+                    "body_markdown": body_markdown,
+                }
+            ),
+            call_id="cache-boundary-commit-1",
+        )
+        responses = [
+            _mock_response(
+                content=commit_prose,
+                finish_reason="tool_calls",
+                tool_calls=[commit_call],
+            ),
+            _mock_response(content=None, finish_reason="stop"),
+            _mock_response(content="acknowledged", finish_reason="stop"),
+        ]
+        api_call_index = 0
+
+        def model_response(*args, **kwargs):
+            nonlocal api_call_index
+            del args, kwargs
+            response = responses[api_call_index]
+            if api_call_index == 0:
+                # Model the streaming path retaining the same prose that the
+                # completed response carries. The patched reset makes this a
+                # sentinel for the receipt boundary, not the next API call.
+                agent._current_streamed_assistant_text = commit_prose
+            elif api_call_index == 1:
+                assert agent._last_content_with_tools is None
+                assert agent._last_content_tools_all_housekeeping is False
+                assert agent._current_streamed_assistant_text == ""
+            api_call_index += 1
+            return response
+
+        agent.client.chat.completions.create.side_effect = model_response
+        receipt = {
+            "kind": "workflow_outcome_commit",
+            "scope_id": "workflow-outcome:cache-boundary",
+            "receipt_id": "receipt-cache-boundary",
+            "outcome_artifact_id": "outcome:cache-boundary",
+        }
+
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                return_value=json.dumps(
+                    {"status": "ok", "completion_receipt": receipt}
+                ),
+            ),
+            patch.object(agent, "_reset_stream_delivery_tracking"),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("commit without replaying prose")
+
+        assert api_call_index == 1
+        assert result["final_response"] == "Committed."
+        assert body_markdown not in json.dumps(result, ensure_ascii=False)
+        assert commit_prose not in json.dumps(result, ensure_ascii=False)
+        assert agent._last_content_with_tools is None
+        assert agent._current_streamed_assistant_text == ""
 
     @pytest.mark.parametrize(
         ("status", "kind", "scope_id"),

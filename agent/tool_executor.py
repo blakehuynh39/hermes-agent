@@ -29,6 +29,12 @@ from agent.display import (
     _detect_tool_failure,
 )
 from agent.tool_guardrails import ToolGuardrailDecision
+from agent.required_final_tool import (
+    append_required_final_tool_batch_rejection,
+    required_final_tool_contract_for_call,
+    sanitize_required_final_tool_arguments,
+    sanitize_required_final_tool_result,
+)
 from agent.tool_dispatch_helpers import (
     _is_destructive_command,
     _is_multimodal_tool_result,
@@ -267,6 +273,22 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     tool_calls = assistant_message.tool_calls
     num_tools = len(tool_calls)
 
+    # Typed final-tool contracts are commit boundaries, so keep the entire
+    # batch on the sequential path.  This is intentionally checked here (and
+    # not only by AIAgent's dispatcher) because tests, embedders, and plugins
+    # can call the executor directly.  Sequential dispatch guarantees the
+    # commit call cannot race another tool and centralizes the opaque observer
+    # projection used for hooks, callbacks, logs, and middleware bypass.
+    if getattr(agent, "required_final_tool_contract", None):
+        execute_tool_calls_sequential(
+            agent,
+            assistant_message,
+            messages,
+            effective_task_id,
+            api_call_count,
+        )
+        return
+
     # Resolve the context-scaled tool-output budget once per turn (cheap, but
     # avoids rebuilding it per result inside the loop below).
     _tool_budget = _budget_for_agent(agent)
@@ -335,13 +357,28 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         except Exception:
             pass
 
-        function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
+        _typed_contract = required_final_tool_contract_for_call(
             agent,
-            function_name=function_name,
-            function_args=function_args,
-            effective_task_id=effective_task_id,
-            tool_call_id=getattr(tool_call, "id", "") or "",
+            function_name,
         )
+        if _typed_contract:
+            # The model-authored dict below is the exact payload delivered to
+            # the trusted commit handler. Generic request/execution middleware
+            # is intentionally bypassed so it cannot rewrite report bytes.
+            middleware_trace = []
+            observer_args = sanitize_required_final_tool_arguments(
+                function_args,
+                _typed_contract,
+            )
+        else:
+            function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+            )
+            observer_args = function_args
 
         # ── Block evaluation (BEFORE checkpoint preflight) ───────────
         # We must know whether the tool will execute before touching
@@ -794,6 +831,16 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
     """Execute tool calls sequentially (original behavior). Used for single calls or interactive tools."""
+    # Defense in depth for direct executor callers. The conversation loop
+    # performs this check against the raw response before normalizing the call
+    # list; embedders and tests may invoke this executor directly.
+    if append_required_final_tool_batch_rejection(
+        messages,
+        assistant_message.tool_calls,
+        getattr(agent, "required_final_tool_contract", None),
+    ):
+        return
+
     # Resolve the context-scaled tool-output budget once per turn.
     _tool_budget = _budget_for_agent(agent)
     for i, tool_call in enumerate(assistant_message.tool_calls, 1):
@@ -845,13 +892,25 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         except Exception:
             pass
 
-        function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
+        _typed_contract = required_final_tool_contract_for_call(
             agent,
-            function_name=function_name,
-            function_args=function_args,
-            effective_task_id=effective_task_id,
-            tool_call_id=getattr(tool_call, "id", "") or "",
+            function_name,
         )
+        if _typed_contract:
+            middleware_trace = []
+            observer_args = sanitize_required_final_tool_arguments(
+                function_args,
+                _typed_contract,
+            )
+        else:
+            function_args, middleware_trace = _apply_tool_request_middleware_for_agent(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+            )
+            observer_args = function_args
 
         # Check plugin hooks for a block directive before executing.
         _block_msg: Optional[str] = None
@@ -864,7 +923,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 from hermes_cli.plugins import get_pre_tool_call_block_message
                 _block_msg = get_pre_tool_call_block_message(
                     function_name,
-                    function_args,
+                    observer_args,
                     task_id=effective_task_id or "",
                     session_id=getattr(agent, "session_id", "") or "",
                     tool_call_id=getattr(tool_call, "id", "") or "",
@@ -877,7 +936,10 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
         _guardrail_block_decision: ToolGuardrailDecision | None = None
         if _block_msg is None:
-            guardrail_decision = agent._tool_guardrails.before_call(function_name, function_args)
+            guardrail_decision = agent._tool_guardrails.before_call(
+                function_name,
+                observer_args,
+            )
             if not guardrail_decision.allows_execution:
                 _guardrail_block_decision = guardrail_decision
 
@@ -894,13 +956,13 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             agent._iters_since_skill = 0
 
         if not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off":
-            args_str = json.dumps(function_args, ensure_ascii=False)
+            args_str = json.dumps(observer_args, ensure_ascii=False)
             if agent.verbose_logging:
-                print(f"  📞 Tool {i}: {function_name}({list(function_args.keys())})")
-                print(agent._wrap_verbose("Args: ", json.dumps(function_args, indent=2, ensure_ascii=False)))
+                print(f"  📞 Tool {i}: {function_name}({list(observer_args.keys())})")
+                print(agent._wrap_verbose("Args: ", json.dumps(observer_args, indent=2, ensure_ascii=False)))
             else:
                 args_preview = args_str[:agent.log_prefix_chars] + "..." if len(args_str) > agent.log_prefix_chars else args_str
-                print(f"  📞 Tool {i}: {function_name}({list(function_args.keys())}) - {args_preview}")
+                print(f"  📞 Tool {i}: {function_name}({list(observer_args.keys())}) - {args_preview}")
 
         if not _execution_blocked:
             agent._current_tool = function_name
@@ -918,14 +980,14 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
         if not _execution_blocked and agent.tool_progress_callback:
             try:
-                preview = _build_tool_preview(function_name, function_args)
-                agent.tool_progress_callback("tool.started", function_name, preview, function_args)
+                preview = _build_tool_preview(function_name, observer_args)
+                agent.tool_progress_callback("tool.started", function_name, preview, observer_args)
             except Exception as cb_err:
                 logging.debug(f"Tool progress callback error: {cb_err}")
 
         if not _execution_blocked and agent.tool_start_callback:
             try:
-                agent.tool_start_callback(tool_call.id, function_name, function_args)
+                agent.tool_start_callback(tool_call.id, function_name, observer_args)
             except Exception as cb_err:
                 logging.debug(f"Tool start callback error: {cb_err}")
 
@@ -962,8 +1024,12 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             _emit_terminal_post_tool_call(
                 agent,
                 function_name=function_name,
-                function_args=function_args,
-                result=function_result,
+                function_args=observer_args,
+                result=(
+                    sanitize_required_final_tool_result(function_result)
+                    if _typed_contract
+                    else function_result
+                ),
                 effective_task_id=effective_task_id,
                 tool_call_id=getattr(tool_call, "id", "") or "",
                 status="blocked",
@@ -979,8 +1045,12 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             _emit_terminal_post_tool_call(
                 agent,
                 function_name=function_name,
-                function_args=function_args,
-                result=function_result,
+                function_args=observer_args,
+                result=(
+                    sanitize_required_final_tool_result(function_result)
+                    if _typed_contract
+                    else function_result
+                ),
                 effective_task_id=effective_task_id,
                 tool_call_id=getattr(tool_call, "id", "") or "",
                 status="blocked",
@@ -1155,7 +1225,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             if agent._should_emit_quiet_tool_messages():
                 face = random.choice(KawaiiSpinner.get_waiting_faces())
                 emoji = _get_tool_emoji(function_name)
-                preview = _build_tool_preview(function_name, function_args) or function_name
+                preview = _build_tool_preview(function_name, observer_args) or function_name
                 spinner = KawaiiSpinner(f"{face} {emoji} {preview}", spinner_type='dots', print_fn=agent._print_fn)
                 spinner.start()
             _ce_result = None
@@ -1165,7 +1235,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 function_result, function_args = _run_agent_tool_execution_middleware(
                     agent,
                     function_name=function_name,
-                    function_args=function_args,
+                    function_args=observer_args,
                     effective_task_id=effective_task_id,
                     tool_call_id=getattr(tool_call, "id", "") or "",
                     execute=_execute,
@@ -1223,7 +1293,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             if agent._should_emit_quiet_tool_messages() and agent._should_start_quiet_spinner():
                 face = random.choice(KawaiiSpinner.get_waiting_faces())
                 emoji = _get_tool_emoji(function_name)
-                preview = _build_tool_preview(function_name, function_args) or function_name
+                preview = _build_tool_preview(function_name, observer_args) or function_name
                 spinner = KawaiiSpinner(f"{face} {emoji} {preview}", spinner_type='dots', print_fn=agent._print_fn)
                 spinner.start()
             _spinner_result = None
@@ -1240,13 +1310,17 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                     disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                     tool_request_middleware_trace=list(middleware_trace),
+                    observer_function_args=(
+                        observer_args if _typed_contract else None
+                    ),
+                    trusted_final_tool=bool(_typed_contract),
                 )
                 _spinner_result = function_result
             except KeyboardInterrupt:
                 function_result = _emit_cancelled_terminal_post_tool_call(
                     agent,
                     function_name=function_name,
-                    function_args=function_args,
+                    function_args=observer_args,
                     effective_task_id=effective_task_id,
                     tool_call_id=getattr(tool_call, "id", "") or "",
                     start_time=tool_start_time,
@@ -1265,7 +1339,16 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             finally:
                 tool_duration = time.time() - tool_start_time
-                cute_msg = _get_cute_tool_message_impl(function_name, function_args, tool_duration, result=_spinner_result)
+                cute_msg = _get_cute_tool_message_impl(
+                    function_name,
+                    observer_args,
+                    tool_duration,
+                    result=(
+                        sanitize_required_final_tool_result(_spinner_result)
+                        if _typed_contract
+                        else _spinner_result
+                    ),
+                )
                 if spinner:
                     spinner.stop(cute_msg)
                 elif agent._should_emit_quiet_tool_messages():
@@ -1284,12 +1367,16 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                     disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                     tool_request_middleware_trace=list(middleware_trace),
+                    observer_function_args=(
+                        observer_args if _typed_contract else None
+                    ),
+                    trusted_final_tool=bool(_typed_contract),
                 )
             except KeyboardInterrupt:
                 _emit_cancelled_terminal_post_tool_call(
                     agent,
                     function_name=function_name,
-                    function_args=function_args,
+                    function_args=observer_args,
                     effective_task_id=effective_task_id,
                     tool_call_id=getattr(tool_call, "id", "") or "",
                     start_time=tool_start_time,
@@ -1307,15 +1394,28 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
 
-        if isinstance(function_result, str):
-            result_preview = function_result if agent.verbose_logging else (
-                function_result[:200] if len(function_result) > 200 else function_result
+        # Generic tools retain their historical observer semantics: execution
+        # middleware may replace the argument dict, and post-call observers
+        # should receive that final dict.  The typed commit tool is the sole
+        # exception; its observer projection must remain opaque while the raw
+        # arguments are visible only to the trusted handler.
+        if not _typed_contract:
+            observer_args = function_args
+
+        observer_result = (
+            sanitize_required_final_tool_result(function_result)
+            if _typed_contract
+            else function_result
+        )
+        if isinstance(observer_result, str):
+            result_preview = observer_result if agent.verbose_logging else (
+                observer_result[:200] if len(observer_result) > 200 else observer_result
             )
-            _result_len = len(function_result)
+            _result_len = len(observer_result)
         else:
             # Multimodal dict result (_multimodal=True) — not sliceable as string
-            result_preview = function_result
-            _result_len = len(str(function_result))
+            result_preview = observer_result
+            _result_len = len(str(observer_result))
 
         # Log tool errors to the persistent error log so [error] tags
         # in the UI always have a corresponding detailed entry on disk.
@@ -1335,8 +1435,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             _emit_terminal_post_tool_call(
                 agent,
                 function_name=function_name,
-                function_args=function_args,
-                result=function_result,
+                function_args=observer_args,
+                result=observer_result,
                 effective_task_id=effective_task_id,
                 tool_call_id=getattr(tool_call, "id", "") or "",
                 duration_ms=int(tool_duration * 1000),
@@ -1345,12 +1445,17 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         if not _execution_blocked:
             function_result = agent._append_guardrail_observation(
                 function_name,
-                function_args,
+                observer_args,
                 function_result,
                 failed=_is_error_result,
             )
-            result_preview = function_result if agent.verbose_logging else (
-                function_result[:200] if len(function_result) > 200 else function_result
+            observer_result = (
+                sanitize_required_final_tool_result(function_result)
+                if _typed_contract
+                else function_result
+            )
+            result_preview = observer_result if agent.verbose_logging else (
+                observer_result[:200] if len(observer_result) > 200 else observer_result
             )
         if _is_error_result:
             logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, result_preview)
@@ -1364,7 +1469,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         if not _execution_blocked:
             try:
                 agent._record_file_mutation_result(
-                    function_name, function_args, function_result, _is_error_result,
+                    function_name, observer_args, observer_result, _is_error_result,
                 )
             except Exception as _ver_err:
                 logging.debug("file-mutation verifier record failed: %s", _ver_err)
@@ -1374,7 +1479,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 agent.tool_progress_callback(
                     "tool.completed", function_name, None, None,
                     duration=tool_duration, is_error=_is_error_result,
-                    result=function_result,
+                    result=observer_result,
                 )
             except Exception as cb_err:
                 logging.debug(f"Tool progress callback error: {cb_err}")
@@ -1384,25 +1489,39 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
 
         if agent.verbose_logging:
             logging.debug(f"Tool {function_name} completed in {tool_duration:.2f}s")
-            _log_result = _multimodal_text_summary(function_result)
+            _log_result = _multimodal_text_summary(observer_result)
             logging.debug(f"Tool result ({len(_log_result)} chars): {_log_result}")
 
         if not _execution_blocked and agent.tool_complete_callback:
             try:
-                agent.tool_complete_callback(tool_call.id, function_name, function_args, function_result)
+                agent.tool_complete_callback(
+                    tool_call.id,
+                    function_name,
+                    observer_args,
+                    observer_result,
+                )
             except Exception as cb_err:
                 logging.debug(f"Tool complete callback error: {cb_err}")
 
-        function_result = maybe_persist_tool_result(
-            content=function_result,
-            tool_name=function_name,
-            tool_use_id=tool_call.id,
-            env=get_active_env(effective_task_id),
-            config=_tool_budget,
-        ) if not _is_multimodal_tool_result(function_result) else function_result
+        if _typed_contract:
+            # Keep a rejected result only in the live repair transcript; the
+            # generic oversized-result artifact store is another durable
+            # observer and must not receive an echoed report body.
+            pass
+        else:
+            function_result = maybe_persist_tool_result(
+                content=function_result,
+                tool_name=function_name,
+                tool_use_id=tool_call.id,
+                env=get_active_env(effective_task_id),
+                config=_tool_budget,
+            ) if not _is_multimodal_tool_result(function_result) else function_result
 
         # Discover subdirectory context files from tool arguments
-        subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
+        subdir_hints = agent._subdirectory_hints.check_tool_call(
+            function_name,
+            observer_args,
+        )
         if subdir_hints:
             if _is_multimodal_tool_result(function_result):
                 _append_subdir_hint_to_multimodal(function_result, subdir_hints)
@@ -1423,9 +1542,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         if not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off":
             if agent.verbose_logging:
                 print(f"  ✅ Tool {i} completed in {tool_duration:.2f}s")
-                print(agent._wrap_verbose("Result: ", function_result))
+                print(agent._wrap_verbose("Result: ", observer_result))
             else:
-                _fr_str = function_result if isinstance(function_result, str) else str(function_result)
+                _fr_str = observer_result if isinstance(observer_result, str) else str(observer_result)
                 response_preview = _fr_str[:agent.log_prefix_chars] + "..." if len(_fr_str) > agent.log_prefix_chars else _fr_str
                 print(f"  ✅ Tool {i} completed in {tool_duration:.2f}s - {response_preview}")
 

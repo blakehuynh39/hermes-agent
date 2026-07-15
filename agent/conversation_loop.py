@@ -55,6 +55,15 @@ from agent.model_metadata import (
 )
 from agent.process_bootstrap import _install_safe_stdio
 from agent.prompt_caching import apply_anthropic_cache_control
+from agent.required_final_tool import (
+    TYPED_FINAL_TOOL_ACKNOWLEDGEMENT,
+    append_required_final_tool_batch_rejection,
+    clear_typed_final_tool_transient_state,
+    required_final_tool_batch_conflict,
+    sanitize_required_final_tool_assistant_message,
+    sanitize_required_final_tool_observer_messages,
+    sanitize_typed_final_tool_messages,
+)
 from agent.retry_utils import jittered_backoff
 from agent.trajectory import has_incomplete_scratchpad
 from agent.tool_dispatch_helpers import _collapse_external_pause_tool_batch
@@ -565,6 +574,7 @@ def run_conversation(
     effective_task_id = _ctx.effective_task_id
     turn_id = _ctx.turn_id
     current_turn_user_idx = _ctx.current_turn_user_idx
+    agent._required_final_tool_current_turn_start = current_turn_user_idx
     repair_mode = _ctx.repair_mode
     _should_review_memory = _ctx.should_review_memory
     _plugin_user_context = _ctx.plugin_user_context
@@ -591,10 +601,19 @@ def run_conversation(
 
     def _required_final_tool_missing_result() -> Dict[str, Any]:
         agent._drop_required_final_tool_scaffolding(messages)
-        agent._persist_session(messages, conversation_history)
+        public_messages = agent._required_final_tool_persistence_projection(
+            messages,
+        )
+        # Exhaustion ends the private repair lifecycle.  Cross the boundary
+        # before invoking persistence (including embedder overrides), rather
+        # than relying on the default persistence implementation to remember
+        # to project a raw transcript it should never need.
+        agent._persist_session(public_messages, conversation_history)
+        agent._session_messages = public_messages
+        clear_typed_final_tool_transient_state(agent)
         return {
             "final_response": None,
-            "messages": messages,
+            "messages": public_messages,
             "api_calls": api_call_count,
             "completed": False,
             "partial": True,
@@ -1143,6 +1162,23 @@ def run_conversation(
                         # provider client.  New consumers should read the
                         # sanitised view from ``request["body"]["messages"]``.
                         _request_payload = agent._api_request_payload_for_hook(api_kwargs)
+                        _observer_contract = getattr(
+                            agent,
+                            "required_final_tool_contract",
+                            None,
+                        )
+                        _observer_conversation_history = (
+                            sanitize_required_final_tool_observer_messages(
+                                messages,
+                                _observer_contract,
+                            )
+                        )
+                        _observer_request_messages = (
+                            sanitize_required_final_tool_observer_messages(
+                                request_messages,
+                                _observer_contract,
+                            )
+                        )
                         _invoke_hook(
                             "pre_api_request",
                             task_id=effective_task_id,
@@ -1150,16 +1186,14 @@ def run_conversation(
                             api_request_id=api_request_id,
                             session_id=agent.session_id or "",
                             user_message=original_user_message,
-                            conversation_history=list(messages),
+                            conversation_history=_observer_conversation_history,
                             platform=agent.platform or "",
                             model=agent.model,
                             provider=agent.provider,
                             base_url=agent.base_url,
                             api_mode=agent.api_mode,
                             api_call_count=api_call_count,
-                            request_messages=list(request_messages)
-                            if isinstance(request_messages, list)
-                            else [],
+                            request_messages=_observer_request_messages,
                             message_count=len(api_messages),
                             tool_count=len(agent.tools or []),
                             approx_input_tokens=approx_tokens,
@@ -3733,11 +3767,25 @@ def run_conversation(
                     has_hook,
                     invoke_hook as _invoke_hook,
                 )
+                _observer_assistant_message = (
+                    sanitize_required_final_tool_assistant_message(
+                        assistant_message,
+                        getattr(agent, "required_final_tool_contract", None),
+                        # Typed-commit prose is non-canonical even before the
+                        # model emits a valid call. Keep observer surfaces
+                        # opaque while the live transcript remains available
+                        # for the bounded repair loop.
+                        force_opaque=True,
+                    )
+                )
                 if has_hook("post_api_request"):
                     _assistant_tool_calls = (
-                        getattr(assistant_message, "tool_calls", None) or []
+                        getattr(_observer_assistant_message, "tool_calls", None)
+                        or []
                     )
-                    _assistant_text = assistant_message.content or ""
+                    _assistant_text = (
+                        getattr(_observer_assistant_message, "content", None) or ""
+                    )
                     _api_ended_at = api_start_time + api_duration
                     _invoke_hook(
                         "post_api_request",
@@ -3759,11 +3807,11 @@ def run_conversation(
                         response_model=getattr(response, "model", None),
                         response=agent._api_response_payload_for_hook(
                             response,
-                            assistant_message,
+                            _observer_assistant_message,
                             finish_reason=finish_reason,
                         ),
                         usage=agent._usage_summary_for_api_request_hook(response),
-                        assistant_message=assistant_message,
+                        assistant_message=_observer_assistant_message,
                         assistant_content_chars=len(_assistant_text),
                         assistant_tool_call_count=len(_assistant_tool_calls),
                     )
@@ -3771,7 +3819,11 @@ def run_conversation(
                 pass
 
             # Handle assistant response
-            if assistant_message.content and not agent.quiet_mode:
+            if (
+                assistant_message.content
+                and not agent.quiet_mode
+                and not getattr(agent, "required_final_tool_contract", None)
+            ):
                 if agent.verbose_logging:
                     agent._vprint(f"{agent.log_prefix}🤖 Assistant: {assistant_message.content}")
                 else:
@@ -3779,7 +3831,11 @@ def run_conversation(
 
             # Notify progress callback of model's thinking (used by subagent
             # delegation to relay the child's reasoning to the parent display).
-            if (assistant_message.content and agent.tool_progress_callback):
+            if (
+                assistant_message.content
+                and agent.tool_progress_callback
+                and not getattr(agent, "required_final_tool_contract", None)
+            ):
                 _think_text = assistant_message.content.strip()
                 # Strip reasoning XML tags that shouldn't leak to parent display
                 _think_text = re.sub(
@@ -3897,7 +3953,14 @@ def run_conversation(
                     agent._vprint(f"{agent.log_prefix}🔧 Processing {len(assistant_message.tool_calls)} tool call(s)...")
                 
                 if agent.verbose_logging:
-                    for tc in assistant_message.tool_calls:
+                    _log_assistant_message = (
+                        sanitize_required_final_tool_assistant_message(
+                            assistant_message,
+                            getattr(agent, "required_final_tool_contract", None),
+                            force_opaque=True,
+                        )
+                    )
+                    for tc in _log_assistant_message.tool_calls:
                         logging.debug(f"Tool call: {tc.function.name} with args: {tc.function.arguments[:200]}...")
                 
                 # Validate tool call names - detect model hallucinations
@@ -3908,6 +3971,40 @@ def run_conversation(
                         if repaired:
                             print(f"{agent.log_prefix}🔧 Auto-repaired tool name: '{tc.function.name}' -> '{repaired}'")
                             tc.function.name = repaired
+
+                # A typed final tool is the exclusive authority boundary for
+                # this response. Check the raw batch before any validation or
+                # call-list normalization can replace this invariant with a
+                # narrower error path or hide a sibling call.
+                _typed_batch_conflict = required_final_tool_batch_conflict(
+                    assistant_message.tool_calls,
+                    getattr(agent, "required_final_tool_contract", None),
+                )
+                if _typed_batch_conflict is not None:
+                    assistant_msg = agent._build_assistant_message(
+                        assistant_message,
+                        finish_reason,
+                    )
+                    while (
+                        messages
+                        and isinstance(messages[-1], dict)
+                        and messages[-1].get("_thinking_prefill")
+                    ):
+                        messages.pop()
+                    messages.append(assistant_msg)
+                    agent._emit_interim_assistant_message(assistant_msg)
+                    agent._record_required_final_tool_calls(
+                        assistant_message.tool_calls
+                    )
+                    append_required_final_tool_batch_rejection(
+                        messages,
+                        assistant_message.tool_calls,
+                        getattr(agent, "required_final_tool_contract", None),
+                    )
+                    agent._post_tool_empty_retried = False
+                    agent._session_messages = messages
+                    continue
+
                 invalid_tool_calls = [
                     tc.function.name for tc in assistant_message.tool_calls
                     if tc.function.name not in agent.valid_tool_names
@@ -4165,7 +4262,34 @@ def run_conversation(
                 # Capture the receipt before context compression can replace
                 # the concrete assistant/tool exchange with a summary.
                 if getattr(agent, "required_final_tool_contract", None):
-                    agent._find_required_final_tool_receipt(messages)
+                    _typed_receipt = agent._find_required_final_tool_receipt(messages)
+                    if _typed_receipt is not None:
+                        # The commit is now authoritative. Repair scaffolding is
+                        # no longer needed, and a second model call would only
+                        # create a post-commit failure window. Project the live
+                        # turn, append a deterministic local acknowledgement,
+                        # and terminate with the verified receipt cached on the
+                        # agent.
+                        agent._drop_required_final_tool_scaffolding(messages)
+                        messages = sanitize_typed_final_tool_messages(
+                            messages,
+                            _typed_receipt,
+                            getattr(agent, "required_final_tool_contract", None),
+                            in_place=True,
+                            current_turn_start=current_turn_user_idx,
+                        )
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": TYPED_FINAL_TOOL_ACKNOWLEDGEMENT,
+                                "_required_final_tool_ack": True,
+                            }
+                        )
+                        clear_typed_final_tool_transient_state(agent)
+                        agent._session_messages = messages
+                        final_response = TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
+                        _turn_exit_reason = "required_final_tool_committed"
+                        break
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision

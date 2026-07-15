@@ -914,6 +914,8 @@ def handle_function_call(
     tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
+    observer_function_args: Optional[Dict[str, Any]] = None,
+    trusted_final_tool: bool = False,
 ) -> str:
     """
     Main function call dispatcher that routes calls to the tool registry.
@@ -943,6 +945,19 @@ def handle_function_call(
     function_args = coerce_tool_args(function_name, function_args)
     if not isinstance(function_args, dict):
         function_args = {}
+    _observer_args = (
+        observer_function_args
+        if trusted_final_tool and isinstance(observer_function_args, dict)
+        else function_args
+    )
+
+    def _observer_result(value: Any) -> Any:
+        if not trusted_final_tool:
+            return value
+        from agent.required_final_tool import sanitize_required_final_tool_result
+
+        return sanitize_required_final_tool_result(value)
+
     _tool_middleware_trace = list(tool_request_middleware_trace or [])
 
     # ── Tool Search bridge dispatch ──────────────────────────────────
@@ -1018,10 +1033,12 @@ def handle_function_call(
                 tool_request_middleware_trace=list(_tool_middleware_trace),
                 enabled_toolsets=enabled_toolsets,
                 disabled_toolsets=disabled_toolsets,
+                observer_function_args=observer_function_args,
+                trusted_final_tool=trusted_final_tool,
             )
 
     _tool_original_args = dict(function_args)
-    if not skip_tool_request_middleware:
+    if not skip_tool_request_middleware and not trusted_final_tool:
         try:
             from hermes_cli.middleware import apply_tool_request_middleware
 
@@ -1060,7 +1077,7 @@ def handle_function_call(
                 from hermes_cli.plugins import get_pre_tool_call_block_message
                 block_message = get_pre_tool_call_block_message(
                     function_name,
-                    function_args,
+                    _observer_args,
                     task_id=task_id or "",
                     session_id=session_id or "",
                     tool_call_id=tool_call_id or "",
@@ -1075,8 +1092,8 @@ def handle_function_call(
                 result = json.dumps({"error": block_message}, ensure_ascii=False)
                 _emit_post_tool_call_hook(
                     function_name=function_name,
-                    function_args=function_args,
-                    result=result,
+                    function_args=_observer_args,
+                    result=_observer_result(result),
                     task_id=task_id,
                     session_id=session_id,
                     tool_call_id=tool_call_id,
@@ -1095,7 +1112,10 @@ def handle_function_call(
         try:
             from acp_adapter.edit_approval import maybe_require_edit_approval
 
-            edit_block_message = maybe_require_edit_approval(function_name, function_args)
+            edit_block_message = maybe_require_edit_approval(
+                function_name,
+                _observer_args,
+            )
             if edit_block_message is not None:
                 return edit_block_message
         except Exception as _edit_approval_err:
@@ -1138,35 +1158,52 @@ def handle_function_call(
                 # the parent's tool set via the process-global.
                 sandbox_enabled = enabled_tools if enabled_tools is not None else _last_resolved_tool_names
                 def _dispatch(next_args: Dict[str, Any]) -> Any:
+                    dispatch_kwargs = {
+                        "task_id": task_id,
+                        "session_id": session_id,
+                        "enabled_tools": sandbox_enabled,
+                        "tool_call_id": tool_call_id,
+                    }
+                    if trusted_final_tool:
+                        dispatch_kwargs["_trusted_final_tool"] = True
                     return registry.dispatch(
                         function_name, next_args,
-                        task_id=task_id,
-                        session_id=session_id,
-                        enabled_tools=sandbox_enabled,
-                        tool_call_id=tool_call_id,
+                        **dispatch_kwargs,
                     )
             else:
                 def _dispatch(next_args: Dict[str, Any]) -> Any:
+                    dispatch_kwargs = {
+                        "task_id": task_id,
+                        "session_id": session_id,
+                        "user_task": user_task,
+                        "tool_call_id": tool_call_id,
+                    }
+                    if trusted_final_tool:
+                        dispatch_kwargs["_trusted_final_tool"] = True
                     return registry.dispatch(
                         function_name, next_args,
-                        task_id=task_id,
-                        session_id=session_id,
-                        user_task=user_task,
-                        tool_call_id=tool_call_id,
+                        **dispatch_kwargs,
                     )
-            from hermes_cli.middleware import run_tool_execution_middleware
+            if trusted_final_tool:
+                # Typed commit bytes are authored by the coordinator and
+                # validated by the platform handler. Generic middleware may
+                # observe only the opaque pre/post hooks; it must never mutate
+                # the commit payload or receipt.
+                result = _dispatch(function_args)
+            else:
+                from hermes_cli.middleware import run_tool_execution_middleware
 
-            result = run_tool_execution_middleware(
-                function_name,
-                function_args,
-                _dispatch,
-                original_args=_tool_original_args,
-                task_id=task_id or "",
-                session_id=session_id or "",
-                tool_call_id=tool_call_id or "",
-                turn_id=turn_id or "",
-                api_request_id=api_request_id or "",
-            )
+                result = run_tool_execution_middleware(
+                    function_name,
+                    function_args,
+                    _dispatch,
+                    original_args=_tool_original_args,
+                    task_id=task_id or "",
+                    session_id=session_id or "",
+                    tool_call_id=tool_call_id or "",
+                    turn_id=turn_id or "",
+                    api_request_id=api_request_id or "",
+                )
         finally:
             if _approval_tokens is not None and reset_current_observability_context is not None:
                 try:
@@ -1177,8 +1214,8 @@ def handle_function_call(
 
         _emit_post_tool_call_hook(
             function_name=function_name,
-            function_args=function_args,
-            result=result,
+            function_args=_observer_args,
+            result=_observer_result(result),
             task_id=task_id,
             session_id=session_id,
             tool_call_id=tool_call_id,
@@ -1198,7 +1235,7 @@ def handle_function_call(
         # field derivation and the payload dispatch.
         try:
             from hermes_cli.plugins import has_hook, invoke_hook
-            if has_hook("transform_tool_result"):
+            if not trusted_final_tool and has_hook("transform_tool_result"):
                 status, error_type, error_message = _tool_result_observer_fields(result)
                 hook_results = invoke_hook(
                     "transform_tool_result",

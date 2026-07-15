@@ -1534,6 +1534,31 @@ class AIAgent:
         self._save_session_log(messages)
         self._flush_messages_to_session_db(messages, conversation_history)
 
+    def _required_final_tool_persistence_projection(
+        self,
+        messages: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Return the durable/observer view while retaining live repair state."""
+
+        contract = getattr(self, "required_final_tool_contract", None)
+        if not contract:
+            return messages
+        from agent.required_final_tool import project_required_final_tool_messages
+
+        receipt = getattr(self, "required_final_tool_receipt", None)
+        committed = isinstance(receipt, dict)
+        return project_required_final_tool_messages(
+            messages,
+            contract,
+            receipt=receipt if committed else None,
+            current_turn_start=getattr(
+                self,
+                "_required_final_tool_current_turn_start",
+                None,
+            ),
+            committed=committed,
+        )
+
     def _drop_trailing_empty_response_scaffolding(self, messages: List[Dict]) -> None:
         """Remove private empty-response retry/failure scaffolding from transcript tails.
 
@@ -1779,13 +1804,16 @@ class AIAgent:
             "[System: The previous assistant message was a final response draft, but this session requires final delivery through a tool call.]",
             f"Required final tool(s): {tool_list}.",
             f"Attempt {attempt} of {self.required_final_tool_max_attempts}.",
-            "Call exactly one appropriate required final tool now, using the existing draft as the source of truth. Do not perform new research unless the draft is impossible to deliver as-is.",
+            "Call exactly one appropriate required final tool now, using the immediately preceding assistant draft as the source of truth. Do not perform new research unless the draft is impossible to deliver as-is.",
         ]
         custom = str(getattr(self, "required_final_tool_instruction", "") or "").strip()
         if custom:
             parts.append(custom)
-        if draft_response:
-            parts.extend(["", "Draft response to deliver:", draft_response])
+        # Do not duplicate the authored draft into a synthetic user message.
+        # The assistant draft is already immediately above this repair nudge;
+        # copying it here would turn private model output into a user-role field
+        # consumed by generic request observers and persistence code.
+        del draft_response
         return "\n".join(parts)
 
     @staticmethod
@@ -1905,10 +1933,22 @@ class AIAgent:
                 if isinstance(item, dict)
             }
 
-            for msg in messages:
-                if not isinstance(msg, dict):
+            persistence_messages = self._required_final_tool_persistence_projection(
+                messages
+            )
+            for message_index, raw_msg in enumerate(messages):
+                if not isinstance(raw_msg, dict):
                     continue
-                msg_id = id(msg)
+                msg = (
+                    persistence_messages[message_index]
+                    if message_index < len(persistence_messages)
+                    and isinstance(persistence_messages[message_index], dict)
+                    else raw_msg
+                )
+                # Dedup tracks the live message identity, not the projected
+                # copy created for persistence. Re-projecting on every flush
+                # must not append duplicate DB/FTS rows.
+                msg_id = id(raw_msg)
                 if msg_id in flushed_ids:
                     continue
                 if msg_id in history_ids:
@@ -2011,7 +2051,12 @@ class AIAgent:
         if not self.save_trajectories:
             return
         
-        trajectory = self._convert_to_trajectory_format(messages, user_query, completed)
+        safe_messages = self._required_final_tool_persistence_projection(messages)
+        trajectory = self._convert_to_trajectory_format(
+            safe_messages,
+            user_query,
+            completed,
+        )
         _save_trajectory_to_file(trajectory, self.model, completed)
 
     @staticmethod
@@ -2431,6 +2476,20 @@ class AIAgent:
             for key, value in (api_kwargs or {}).items()
             if key not in {"timeout", "http_client"}
         }
+        contract = getattr(self, "required_final_tool_contract", None)
+        if contract:
+            from agent.required_final_tool import (
+                sanitize_required_final_tool_observer_messages,
+            )
+
+            for message_key in ("messages", "input"):
+                if isinstance(body.get(message_key), list):
+                    body[message_key] = (
+                        sanitize_required_final_tool_observer_messages(
+                            body[message_key],
+                            contract,
+                        )
+                    )
         return self._sanitize_hook_payload(
             {
                 "method": "POST",
@@ -2593,6 +2652,7 @@ class AIAgent:
         messages = messages or self._session_messages
         if not messages:
             return
+        messages = self._required_final_tool_persistence_projection(messages)
 
         # Re-derive the target path each call so /branch and /compress
         # session-id changes land in the right file without any re-point
@@ -4452,12 +4512,13 @@ class AIAgent:
                 if ctx_scrubber is not None:
                     think_tail = ctx_scrubber.feed(think_tail)
                 if think_tail:
-                    callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
-                    for cb in callbacks:
-                        try:
-                            cb(think_tail)
-                        except Exception:
-                            pass
+                    if not getattr(self, "required_final_tool_contract", None):
+                        callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
+                        for cb in callbacks:
+                            try:
+                                cb(think_tail)
+                            except Exception:
+                                pass
                     self._record_streamed_assistant_text(think_tail)
         # Flush any benign partial-tag tail held by the context scrubber so it
         # reaches the UI before we clear state for the next model call.  If
@@ -4466,12 +4527,13 @@ class AIAgent:
         if scrubber is not None:
             tail = scrubber.flush()
             if tail:
-                callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
-                for cb in callbacks:
-                    try:
-                        cb(tail)
-                    except Exception:
-                        pass
+                if not getattr(self, "required_final_tool_contract", None):
+                    callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
+                    for cb in callbacks:
+                        try:
+                            cb(tail)
+                        except Exception:
+                            pass
                 self._record_streamed_assistant_text(tail)
         self._current_streamed_assistant_text = ""
 
@@ -4501,6 +4563,11 @@ class AIAgent:
 
     def _emit_interim_assistant_message(self, assistant_msg: Dict[str, Any]) -> None:
         """Surface a real mid-turn assistant commentary message to the UI layer."""
+        if getattr(self, "required_final_tool_contract", None):
+            # Typed workflow prose is a private draft until its commit tool
+            # returns a verified receipt.  The platform delivers the committed
+            # artifact; an interim callback must never race that boundary.
+            return
         cb = getattr(self, "interim_assistant_callback", None)
         if cb is None or not isinstance(assistant_msg, dict):
             return
@@ -4555,6 +4622,11 @@ class AIAgent:
             ):
                 text = text.lstrip("\n")
         if not text:
+            return
+        if getattr(self, "required_final_tool_contract", None):
+            # Buffer only for the in-process empty-response/repair machinery.
+            # Do not stream an uncommitted draft to UI/TTS/gateway callbacks.
+            self._record_streamed_assistant_text(text)
             return
         callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
         delivered = False
@@ -5483,6 +5555,25 @@ class AIAgent:
         # Allow _vprint during tool execution even with stream consumers
         self._executing_tools = True
         try:
+            _typed_contract = getattr(self, "required_final_tool_contract", None)
+            _typed_name = str(
+                (_typed_contract or {}).get("tool_name") or ""
+            ).strip()
+            if _typed_name and any(
+                getattr(getattr(call, "function", None), "name", "")
+                == _typed_name
+                for call in tool_calls
+            ):
+                # A domain commit is one ordered authority boundary. Keeping
+                # its batch on the sequential path makes the raw-argument
+                # isolation below auditable and prevents sibling callbacks
+                # from racing the verified receipt.
+                return self._execute_tool_calls_sequential(
+                    assistant_message,
+                    messages,
+                    effective_task_id,
+                    api_call_count,
+                )
             if not _should_parallelize_tool_batch(tool_calls):
                 return self._execute_tool_calls_sequential(
                     assistant_message, messages, effective_task_id, api_call_count
@@ -5599,7 +5690,7 @@ class AIAgent:
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         from agent.conversation_loop import run_conversation
-        return run_conversation(
+        result = run_conversation(
             self,
             user_message,
             system_message,
@@ -5611,6 +5702,30 @@ class AIAgent:
             resume_tool_result,
             repair_instruction,
         )
+        contract = getattr(self, "required_final_tool_contract", None)
+        if contract:
+            from agent.required_final_tool import (
+                sanitize_required_final_tool_result_envelope,
+            )
+
+            result = sanitize_required_final_tool_result_envelope(
+                result,
+                contract,
+                current_turn_start=getattr(
+                    self,
+                    "_required_final_tool_current_turn_start",
+                    None,
+                ),
+            )
+            # A turn that has exhausted its repair protocol must not retain
+            # rejected authored bodies in the reusable in-memory session.
+            if (
+                isinstance(result, dict)
+                and result.get("termination_reason") != "external_tool_pending"
+                and isinstance(result.get("messages"), list)
+            ):
+                self._session_messages = result["messages"]
+        return result
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """

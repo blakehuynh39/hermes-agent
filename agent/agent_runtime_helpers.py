@@ -1174,6 +1174,20 @@ def dump_api_request_debug(
         body = copy.deepcopy(api_kwargs)
         body.pop("timeout", None)
         body = {k: v for k, v in body.items() if v is not None}
+        _typed_contract = getattr(agent, "required_final_tool_contract", None)
+        if _typed_contract:
+            from agent.required_final_tool import (
+                sanitize_required_final_tool_observer_messages,
+            )
+
+            for _message_key in ("messages", "input"):
+                if isinstance(body.get(_message_key), list):
+                    body[_message_key] = (
+                        sanitize_required_final_tool_observer_messages(
+                            body[_message_key],
+                            _typed_contract,
+                        )
+                    )
 
         api_key = None
         try:
@@ -1219,6 +1233,20 @@ def dump_api_request_debug(
                     _ra().logger.debug("Could not extract error response details: %s", e)
 
             dump_payload["error"] = error_info
+
+            if _typed_contract:
+                # Provider/client exceptions occasionally echo request
+                # fragments.  Debug metadata remains useful without retaining
+                # those arbitrary strings verbatim.
+                from agent.required_final_tool import (
+                    sanitize_required_final_tool_result,
+                )
+
+                _opaque_error = sanitize_required_final_tool_result(error_info)
+                try:
+                    dump_payload["error"] = json.loads(_opaque_error)
+                except (TypeError, json.JSONDecodeError):
+                    dump_payload["error"] = {"status": "error"}
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         dump_file = agent.logs_dir / f"request_dump_{agent.session_id}_{timestamp}.json"

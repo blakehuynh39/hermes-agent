@@ -292,6 +292,11 @@ def build_turn_context(
         current_turn_user_idx = len(messages) - 1
         agent._persist_user_message_idx = current_turn_user_idx
 
+    # Persistence below happens before control returns to the conversation
+    # loop. Publish the logical boundary now so a typed-contract projection
+    # never reuses the previous turn's index.
+    agent._required_final_tool_current_turn_start = current_turn_user_idx
+
     if not agent.quiet_mode and not (resume_mode or repair_mode):
         _print_preview = summarize_user_message_for_log(user_message)
         agent._safe_print(

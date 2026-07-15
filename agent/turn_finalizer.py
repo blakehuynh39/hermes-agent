@@ -26,6 +26,7 @@ import os
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.required_final_tool import (
+    clear_typed_final_tool_transient_state,
     TYPED_FINAL_TOOL_ACKNOWLEDGEMENT,
     sanitize_typed_final_tool_messages,
 )
@@ -151,6 +152,25 @@ def finalize_turn(
     # killing the turn.
     _cleanup_errors = []
 
+    # A verified typed commit is the privacy and authority boundary. Replace
+    # the live transcript before *any* durable or observer surface sees it;
+    # the canonical authored Markdown lives only in the committed artifact.
+    _verified_final_tool_receipt = None
+    if getattr(agent, "required_final_tool_contract", None):
+        _verified_final_tool_receipt = agent._find_required_final_tool_receipt(
+            messages
+        )
+        if _verified_final_tool_receipt is not None:
+            final_response = TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
+            messages = sanitize_typed_final_tool_messages(
+                messages,
+                _verified_final_tool_receipt,
+                getattr(agent, "required_final_tool_contract", None),
+                in_place=True,
+            )
+            clear_typed_final_tool_transient_state(agent)
+    _public_messages = messages
+
     # Save trajectory if enabled.  ``user_message`` may be a multimodal
     # list of parts; the trajectory format wants a plain string.
     try:
@@ -172,27 +192,15 @@ def finalize_turn(
     # same empty-response loop again.
     try:
         agent._drop_trailing_empty_response_scaffolding(messages)
-        agent._drop_required_final_tool_scaffolding(messages)
+        _drop_required_scaffolding = getattr(
+            agent, "_drop_required_final_tool_scaffolding", None
+        )
+        if callable(_drop_required_scaffolding):
+            _drop_required_scaffolding(messages)
         agent._persist_session(messages, conversation_history)
     except Exception as _persist_err:
         _cleanup_errors.append(f"persist_session: {_persist_err}")
         logger.error("finalize_turn: _persist_session failed: %s", _persist_err, exc_info=True)
-
-    # A verified typed commit makes model-authored final prose non-canonical.
-    # Preserve the real transcript above, then expose only a deterministic
-    # acknowledgement and a redacted copy to hooks/subprocess callers.
-    _verified_final_tool_receipt = None
-    _public_messages = messages
-    if getattr(agent, "required_final_tool_contract", None):
-        _verified_final_tool_receipt = agent._find_required_final_tool_receipt(
-            messages
-        )
-        if _verified_final_tool_receipt is not None:
-            final_response = TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
-            _public_messages = sanitize_typed_final_tool_messages(
-                messages,
-                _verified_final_tool_receipt,
-            )
 
     # ── Turn-exit diagnostic log ─────────────────────────────────────
     # Always logged at INFO so agent.log captures WHY every turn ended.

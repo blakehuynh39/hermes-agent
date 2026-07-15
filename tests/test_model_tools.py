@@ -39,6 +39,67 @@ class TestHandleFunctionCall:
         assert len(parsed["error"]) > 0
         assert "error" in parsed["error"].lower() or "failed" in parsed["error"].lower()
 
+    def test_trusted_final_tool_exception_does_not_echo_authored_body(
+        self,
+        caplog,
+    ):
+        from tools.registry import registry
+
+        tool_name = "test_typed_final_tool_exception_privacy"
+        body = "PRIVATE_TYPED_HANDLER_EXCEPTION_BODY_42"
+        executed = []
+
+        def raising_handler(args, **kwargs):
+            executed.append((dict(args), dict(kwargs)))
+            raise RuntimeError(f"handler echoed {body}")
+
+        registry.register(
+            name=tool_name,
+            toolset="test-typed-final-tool-exception",
+            schema={
+                "name": tool_name,
+                "description": "Test typed commit exception privacy",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "body_markdown": {"type": "string"},
+                    },
+                },
+            },
+            handler=raising_handler,
+        )
+        try:
+            with (
+                patch("hermes_cli.plugins.has_hook", return_value=False),
+                caplog.at_level("ERROR"),
+            ):
+                result = handle_function_call(
+                    tool_name,
+                    {"body_markdown": body},
+                    observer_function_args={
+                        "body_markdown": {
+                            "opaque": True,
+                            "media_type": "text/markdown",
+                        }
+                    },
+                    trusted_final_tool=True,
+                    skip_pre_tool_call_hook=True,
+                    skip_tool_request_middleware=True,
+                )
+
+            assert executed[0][0] == {"body_markdown": body}
+            assert "_trusted_final_tool" not in executed[0][1]
+            assert body not in result
+            assert body not in caplog.text
+            parsed = json.loads(result)
+            assert parsed == {
+                "status": "error",
+                "error": "Typed final tool execution failed",
+                "error_type": "RuntimeError",
+            }
+        finally:
+            registry.deregister(tool_name)
+
     def test_tool_hooks_receive_session_and_tool_call_ids(self):
         with (
             patch("model_tools.registry.dispatch", return_value='{"ok":true}'),
