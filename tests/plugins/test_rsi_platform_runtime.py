@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import types
 
 import pytest
 
@@ -118,6 +119,218 @@ def test_capabilities_advertise_typed_completion_receipts():
     payload = json.loads(runtime._capabilities_handler())
 
     assert payload["capabilities"]["typed_completion_receipts_supported"] is True
+    assert payload["capabilities"]["trusted_review_batch_broker_supported"] is True
+    assert payload["capabilities"]["root_only_review_commit_tool"] is True
+
+
+def _install_review_broker(
+    monkeypatch,
+    *,
+    available=True,
+    validate=True,
+    response=None,
+    status_code=200,
+):
+    captured = {}
+    package = types.ModuleType("rsi_runner")
+    package.__path__ = []
+    broker = types.ModuleType("rsi_runner.review_capability")
+
+    def validate_review_context(context, *, root_session_id):
+        captured["validated_context"] = context
+        captured["validated_root_session_id"] = root_session_id
+        return validate
+
+    def request_review_commit(args, *, task_id, root_session_id):
+        captured["args"] = args
+        captured["task_id"] = task_id
+        captured["root_session_id"] = root_session_id
+        return status_code, dict(response or {})
+
+    broker.validate_review_context = validate_review_context
+    broker.request_review_commit = request_review_commit
+    broker.trusted_review_capability_available = lambda: available
+    package.review_capability = broker
+    monkeypatch.setitem(__import__("sys").modules, "rsi_runner", package)
+    monkeypatch.setitem(
+        __import__("sys").modules, "rsi_runner.review_capability", broker
+    )
+    return captured
+
+
+def _write_review_context(path):
+    path.write_text(
+        json.dumps(
+            {
+                "execution_id": "execution-42",
+                "operation_id": "operation-42",
+                "trace_id": "trace-42",
+                "workflow_id": "workflow-42",
+                "hermes_session_id": "session-42",
+                "review_batch_id": "batch-42",
+                "completion_scope_id": "review-batch:42",
+                "review_batch_version": 7,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_review_submit_schema_is_closed_and_root_tool_is_registered(monkeypatch):
+    registered = {}
+
+    class Context:
+        def register_hook(self, *_args, **_kwargs):
+            pass
+
+        def register_tool(self, **kwargs):
+            registered[kwargs["name"]] = kwargs
+
+    runtime.register(Context())
+
+    tool = registered["rsi_review_submit"]
+    assert tool["toolset"] == "rsi-review"
+    assert tool["handler"] is runtime._review_submit_handler
+    assert tool["check_fn"] is runtime._review_submit_available
+    parameters = tool["schema"]["parameters"]
+    assert parameters["additionalProperties"] is False
+    decision = parameters["properties"]["decisions"]["items"]
+    finding = decision["properties"]["findings"]["items"]
+    assert decision["additionalProperties"] is False
+    assert finding["additionalProperties"] is False
+    assert decision["properties"]["recommendation"]["enum"] == [
+        "approve",
+        "changes_required",
+        "comment_only",
+        "blocked",
+    ]
+
+
+def test_review_submit_uses_trusted_broker_with_exact_args(runtime_files, monkeypatch):
+    context_path = runtime_files.parent / "context.json"
+    _write_review_context(context_path)
+    receipt = {
+        "kind": "review_batch_commit",
+        "scope_id": "review-batch:42",
+        "receipt_id": "receipt-42",
+        "report_artifact_id": "review-report:42",
+        "report_sha256": "a" * 64,
+    }
+    captured = _install_review_broker(
+        monkeypatch,
+        response={"status": "ok", "completion_receipt": receipt},
+    )
+    monkeypatch.setenv("RSI_NATIVE_TOOLS_EXECUTION_TOKEN", "must-not-be-read")
+    args = {
+        "batch_version": 7,
+        "report_markdown": "# Exact report\n\nλ and ```json\n{}\n```",
+        "decisions": [
+            {
+                "target_id": "target-1",
+                "observed_head_sha": "a" * 40,
+                "recommendation": "approve",
+                "full_diff_reviewed": True,
+                "findings": [],
+                "github_body_markdown": "Exact GitHub body",
+            }
+        ],
+    }
+
+    assert runtime._review_submit_available() is True
+    result = json.loads(
+        runtime._review_submit_handler(args, task_id="session-42")
+    )
+
+    assert captured["args"] is args
+    assert captured["task_id"] == "session-42"
+    assert captured["root_session_id"] == "session-42"
+    assert captured["validated_context"]["review_batch_id"] == "batch-42"
+    assert result == {
+        "status": "ok",
+        "status_code": 200,
+        "completion_receipt": receipt,
+    }
+
+
+def test_review_submit_rejects_child_and_invalid_signed_context(
+    runtime_files, monkeypatch
+):
+    context_path = runtime_files.parent / "context.json"
+    _write_review_context(context_path)
+    captured = _install_review_broker(
+        monkeypatch,
+        response={"status": "ok", "completion_receipt": {}},
+    )
+
+    child_result = json.loads(
+        runtime._review_submit_handler(
+            {"report_markdown": "never forwarded"},
+            task_id="delegated-child",
+        )
+    )
+    assert child_result["status"] == "error"
+    assert "root coordinator" in child_result["error"]
+    assert "args" not in captured
+
+    captured = _install_review_broker(monkeypatch, validate=False)
+    assert runtime._review_submit_available() is False
+    invalid_result = json.loads(
+        runtime._review_submit_handler(
+            {"report_markdown": "never forwarded"},
+            task_id="session-42",
+        )
+    )
+    assert invalid_result["status"] == "error"
+    assert "context is unavailable" in invalid_result["error"]
+    assert "args" not in captured
+
+    _install_review_broker(monkeypatch, available=False)
+    assert runtime._review_submit_available() is False
+
+
+def test_review_submit_unavailable_without_trusted_broker(runtime_files, monkeypatch):
+    context_path = runtime_files.parent / "context.json"
+    _write_review_context(context_path)
+    original_import = runtime.importlib.import_module
+
+    def deny_broker(name, *args, **kwargs):
+        if name == "rsi_runner.review_capability":
+            raise ModuleNotFoundError(name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.importlib, "import_module", deny_broker)
+    assert runtime._review_submit_available() is False
+
+
+def test_review_submit_sanitizes_rejected_broker_response(runtime_files, monkeypatch):
+    context_path = runtime_files.parent / "context.json"
+    _write_review_context(context_path)
+    sentinel = "AUTHORED_REPORT_SENTINEL_sk-must-not-echo"
+    _install_review_broker(
+        monkeypatch,
+        status_code=400,
+        response={
+            "status": "error",
+            "error": "invalid payload: " + sentinel,
+            "report_markdown": sentinel,
+        },
+    )
+
+    raw_result = runtime._review_submit_handler(
+        {"report_markdown": sentinel},
+        task_id="session-42",
+    )
+    result = json.loads(raw_result)
+
+    assert result == {
+        "status": "error",
+        "status_code": 400,
+        "error": (
+            "RSI ReviewBatch contract validation rejected the commit; submit "
+            "one complete decision per bound target with matching version and head"
+        ),
+    }
+    assert sentinel not in raw_result
 
 
 def test_review_commit_receipt_and_opaque_bodies_are_enveloped(runtime_files):

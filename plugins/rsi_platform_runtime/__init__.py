@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,15 @@ from agent.required_final_tool import TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
 
 
 PLUGIN_NAME = "rsi_platform_runtime"
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 CONTRACT_VERSION = "execution-envelope/v1"
 CAPABILITIES = {
     "execution_scoped_context_supported": True,
     "execution_envelope_v1_producer": True,
     "atomic_envelope_writer": True,
     "typed_completion_receipts_supported": True,
+    "trusted_review_batch_broker_supported": True,
+    "root_only_review_commit_tool": True,
 }
 
 _STATE_BY_EXECUTION: dict[str, dict[str, Any]] = {}
@@ -186,6 +189,79 @@ def _load_context() -> dict[str, Any]:
         if actual != expected:
             raise RuntimeError(f"RSI runtime context {key} mismatch: expected {expected!r}, got {actual!r}.")
     return parsed
+
+
+def _review_runtime_context() -> dict[str, Any]:
+    """Load the ReviewBatch binding required by the root commit tool."""
+
+    context = _load_context()
+    required = {
+        "hermes_session_id": _string(context.get("hermes_session_id")),
+        "review_batch_id": _string(context.get("review_batch_id")),
+        "completion_scope_id": _string(context.get("completion_scope_id")),
+    }
+    missing = [key for key, value in required.items() if not value]
+    if missing:
+        raise RuntimeError(
+            "RSI ReviewBatch runtime context is missing: " + ", ".join(missing)
+        )
+    try:
+        version = int(context.get("review_batch_version") or 0)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("RSI ReviewBatch runtime context has an invalid version") from exc
+    if version < 1:
+        raise RuntimeError("RSI ReviewBatch runtime context has an invalid version")
+    return context
+
+
+def _trusted_review_broker() -> tuple[Any, Any, Any]:
+    """Return the runner-owned broker functions, or fail closed.
+
+    The broker module is optional for ordinary Hermes installations.  Managed
+    RSI workers install it before plugin discovery and bind it to a signed,
+    in-memory capability.  This plugin intentionally has no HTTP or bearer
+    fallback: without that parent-owned client the effect tool is unavailable.
+    """
+
+    try:
+        broker = importlib.import_module("rsi_runner.review_capability")
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise RuntimeError("trusted RSI review broker is not installed") from exc
+    request = getattr(broker, "request_review_commit", None)
+    validate = getattr(broker, "validate_review_context", None)
+    available = getattr(broker, "trusted_review_capability_available", None)
+    if not callable(request) or not callable(validate) or not callable(available):
+        raise RuntimeError("trusted RSI review broker contract is unavailable")
+    return request, validate, available
+
+
+def _validated_trusted_review_broker(
+    context: dict[str, Any],
+) -> tuple[Any, str]:
+    """Bind staged context to the signed capability and return its client."""
+
+    request, validate, available = _trusted_review_broker()
+    root_session_id = _string(context.get("hermes_session_id"))
+    try:
+        valid = bool(available()) and bool(
+            validate(context, root_session_id=root_session_id)
+        )
+    except Exception as exc:
+        raise RuntimeError("trusted RSI review context validation failed") from exc
+    if not valid:
+        raise RuntimeError("trusted RSI review context validation failed")
+    return request, root_session_id
+
+
+def _review_submit_available() -> bool:
+    """Availability check used by the tool registry (fail closed)."""
+
+    try:
+        context = _review_runtime_context()
+        _validated_trusted_review_broker(context)
+        return True
+    except Exception:
+        return False
 
 
 def _fsync_parent(path: Path) -> None:
@@ -504,6 +580,191 @@ def _capabilities_handler(_args=None, **_kwargs) -> str:
     )
 
 
+_REVIEW_SUBMIT_SCHEMA = {
+    "name": "rsi_review_submit",
+    "description": (
+        "Atomically commit the complete RSI ReviewBatch. Call exactly once from "
+        "the root coordinator after reviewing every bound target. The platform "
+        "binds execution and effect scope; do not include repository coordinates "
+        "or runtime identifiers."
+    ),
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "batch_version": {"type": "integer", "minimum": 1},
+            "report_markdown": {"type": "string", "minLength": 1},
+            "decisions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "target_id": {"type": "string", "minLength": 1},
+                        "observed_head_sha": {
+                            "type": "string",
+                            "pattern": "^[0-9a-fA-F]{40,64}$",
+                        },
+                        "recommendation": {
+                            "type": "string",
+                            "enum": [
+                                "approve",
+                                "changes_required",
+                                "comment_only",
+                                "blocked",
+                            ],
+                        },
+                        "full_diff_reviewed": {"type": "boolean"},
+                        "findings": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "severity": {"type": "string", "minLength": 1},
+                                    "blocking": {"type": "boolean"},
+                                    "title": {"type": "string", "minLength": 1},
+                                    "summary": {"type": "string", "minLength": 1},
+                                    "path": {"type": "string", "minLength": 1},
+                                    "line": {"type": "integer", "minimum": 1},
+                                },
+                                "required": [
+                                    "severity",
+                                    "blocking",
+                                    "title",
+                                    "summary",
+                                ],
+                            },
+                        },
+                        "github_body_markdown": {"type": "string"},
+                    },
+                    "required": [
+                        "target_id",
+                        "observed_head_sha",
+                        "recommendation",
+                        "full_diff_reviewed",
+                        "findings",
+                        "github_body_markdown",
+                    ],
+                },
+            },
+        },
+        "required": ["batch_version", "report_markdown", "decisions"],
+    },
+}
+
+
+def _review_submit_error(message: str, *, status_code: int = 0) -> str:
+    payload: dict[str, Any] = {"status": "error", "error": message}
+    if status_code:
+        payload["status_code"] = status_code
+    return json.dumps(payload, ensure_ascii=True, sort_keys=True)
+
+
+def _review_commit_failure_message(status_code: int) -> str:
+    """Map provider status to a stable message without echoing response data."""
+
+    if status_code == 400:
+        return (
+            "RSI ReviewBatch contract validation rejected the commit; submit "
+            "one complete decision per bound target with matching version and head"
+        )
+    if status_code in {401, 403}:
+        return "RSI ReviewBatch commit authorization was rejected"
+    if status_code == 409:
+        return "RSI ReviewBatch commit conflicted with persisted scope or payload"
+    if status_code == 429 or status_code >= 500:
+        return "RSI ReviewBatch commit service remained temporarily unavailable"
+    return "RSI ReviewBatch commit was rejected"
+
+
+def _review_submit_handler(
+    args: dict[str, Any] | None = None,
+    *,
+    task_id: str = "",
+    session_id: str = "",
+    **kwargs: Any,
+) -> str:
+    """Forward exact authored arguments through the runner-owned broker."""
+
+    if not isinstance(args, dict):
+        return _review_submit_error("rsi_review_submit requires one JSON object")
+    try:
+        context = _review_runtime_context()
+        request_review_commit, root_session_id = _validated_trusted_review_broker(
+            context
+        )
+    except Exception:
+        return _review_submit_error("trusted RSI ReviewBatch context is unavailable")
+
+    dispatch_session_id = _string(task_id) or _string(session_id)
+    if not dispatch_session_id:
+        dispatch_session_id = _string(kwargs.get("task_id")) or _string(
+            kwargs.get("session_id")
+        )
+    if not dispatch_session_id or dispatch_session_id != root_session_id:
+        return _review_submit_error(
+            "rsi_review_submit is restricted to the root coordinator session"
+        )
+
+    try:
+        # Deliberately pass the exact object supplied by the model. Identity,
+        # batch, and effect scope are injected and authorized inside the
+        # parent-owned broker; this plugin never handles a bearer credential.
+        status_code, response = request_review_commit(
+            args,
+            task_id=dispatch_session_id,
+            root_session_id=root_session_id,
+        )
+    except Exception:
+        return _review_submit_error("RSI ReviewBatch commit broker is unavailable")
+    if not isinstance(status_code, int) or not isinstance(response, dict):
+        return _review_submit_error("RSI ReviewBatch commit broker returned an invalid response")
+
+    if not (
+        200 <= status_code < 300
+        and _string(response.get("status")).lower() == "ok"
+    ):
+        return _review_submit_error(
+            _review_commit_failure_message(status_code),
+            status_code=status_code,
+        )
+
+    receipt = response.get("completion_receipt")
+    if not isinstance(receipt, dict):
+        return _review_submit_error(
+            "RSI ReviewBatch commit broker returned an invalid receipt",
+            status_code=status_code,
+        )
+    receipt_keys = (
+        "kind",
+        "scope_id",
+        "receipt_id",
+        "report_artifact_id",
+        "report_sha256",
+    )
+    safe_receipt = {key: receipt.get(key) for key in receipt_keys}
+    if (
+        any(not _string(safe_receipt.get(key)) for key in receipt_keys)
+        or _string(safe_receipt.get("kind")) != "review_batch_commit"
+        or _string(safe_receipt.get("scope_id"))
+        != _string(context.get("completion_scope_id"))
+    ):
+        return _review_submit_error(
+            "RSI ReviewBatch commit broker returned an invalid receipt",
+            status_code=status_code,
+        )
+    result: dict[str, Any] = {
+        "status": "ok",
+        "status_code": status_code,
+        "completion_receipt": safe_receipt,
+    }
+    if isinstance(response.get("replayed"), bool):
+        result["replayed"] = response["replayed"]
+    return json.dumps(result, ensure_ascii=True, sort_keys=True)
+
+
 def register(ctx) -> None:
     ctx.register_hook("post_tool_call", post_tool_call)
     ctx.register_hook("post_llm_call", post_llm_call)
@@ -518,4 +779,12 @@ def register(ctx) -> None:
         },
         handler=_capabilities_handler,
         description="Report RSI platform runtime plugin static capabilities.",
+    )
+    ctx.register_tool(
+        name="rsi_review_submit",
+        toolset="rsi-review",
+        schema=_REVIEW_SUBMIT_SCHEMA,
+        handler=_review_submit_handler,
+        check_fn=_review_submit_available,
+        description=_REVIEW_SUBMIT_SCHEMA["description"],
     )

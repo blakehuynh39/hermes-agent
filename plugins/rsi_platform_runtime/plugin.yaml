@@ -1,6 +1,9 @@
 name: rsi_platform_runtime
-version: "0.1.0"
+version: "0.2.0"
 description: "RSI strict native workflow runtime envelope and delivery facts"
+provides_tools:
+  - rsi_platform_runtime_capabilities
+  - rsi_review_submit
 provides_hooks:
   - post_tool_call
   - post_llm_call
@@ -10,3 +13,5 @@ capabilities:
   execution_envelope_v1_producer: true
   atomic_envelope_writer: true
   typed_completion_receipts_supported: true
+  trusted_review_batch_broker_supported: true
+  root_only_review_commit_tool: true

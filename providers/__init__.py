@@ -15,6 +15,9 @@ plugins override bundled plugins on name collision (last-writer-wins), so
 third parties can monkey-patch or replace any built-in profile without
 editing the repo.
 
+Under either restricted ``HERMES_PLUGIN_SOURCE_POLICY`` mode, user
+model-provider discovery is disabled and bundled profiles cannot be replaced.
+
 For backward compatibility, ``providers/*.py`` files (other than ``base.py``
 and ``__init__.py``) are still discovered via ``pkgutil.iter_modules``.
 This lets out-of-tree users drop a single-file profile into an editable
@@ -36,6 +39,7 @@ import logging
 import sys
 from pathlib import Path
 
+from hermes_cli.plugin_source_policy import restricts_ambient_plugin_sources
 from providers.base import OMIT_TEMPERATURE, ProviderProfile  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -90,6 +94,8 @@ def list_providers() -> list[ProviderProfile]:
 
 def _user_plugins_dir() -> Path | None:
     """Return ``$HERMES_HOME/plugins/model-providers/`` if it exists."""
+    if restricts_ambient_plugin_sources():
+        return None
     try:
         from hermes_constants import get_hermes_home
 
@@ -163,12 +169,18 @@ def _discover_providers() -> None:
     # 2. User plugins — under $HERMES_HOME/plugins/model-providers/<name>/.
     #    These can override any bundled profile of the same name (last-writer-wins
     #    in register_provider()).
-    user_dir = _user_plugins_dir()
-    if user_dir is not None:
-        for child in sorted(user_dir.iterdir()):
-            if not child.is_dir() or child.name.startswith(("_", ".")):
-                continue
-            _import_plugin_dir(child, "user")
+    if not restricts_ambient_plugin_sources():
+        user_dir = _user_plugins_dir()
+        if user_dir is not None:
+            for child in sorted(user_dir.iterdir()):
+                if not child.is_dir() or child.name.startswith(("_", ".")):
+                    continue
+                _import_plugin_dir(child, "user")
+    else:
+        logger.info(
+            "Restricted HERMES_PLUGIN_SOURCE_POLICY — user model-provider "
+            "discovery disabled"
+        )
 
     # 3. Legacy single-file profiles at providers/<name>.py. Kept for
     #    back-compat — if someone drops a ``providers/foo.py`` into an

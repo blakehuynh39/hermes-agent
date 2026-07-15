@@ -16,6 +16,12 @@ Discovers, loads, and manages plugins from four sources:
 Later sources override earlier ones on name collision, so a user or project
 plugin with the same name as a bundled plugin replaces it.
 
+Managed runtimes may set ``HERMES_PLUGIN_SOURCE_POLICY=bundled_only`` to load
+only canonical bundled plugins, or ``trusted_installed`` to additionally load
+verified root-owned package entry points. Both modes skip HERMES_HOME,
+project, and bundled-path overrides. The default remains the four-source
+behavior above.
+
 Each directory plugin must contain a ``plugin.yaml`` manifest **and** an
 ``__init__.py`` with a ``register(ctx)`` function.
 
@@ -39,6 +45,7 @@ import importlib.util
 import inspect
 import logging
 import os
+import stat
 import sys
 import threading
 import types
@@ -47,6 +54,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from hermes_constants import get_hermes_home
+from hermes_cli.plugin_source_policy import (
+    bundled_only_plugin_sources,
+    restricts_ambient_plugin_sources,
+    trusted_installed_plugin_sources,
+)
 from utils import env_var_enabled
 from hermes_cli.config import cfg_get
 from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION, VALID_MIDDLEWARE
@@ -60,7 +72,7 @@ def get_bundled_plugins_dir() -> Path:
     the in-repo path used during development.
     """
     env_override = os.getenv("HERMES_BUNDLED_PLUGINS")
-    if env_override:
+    if env_override and not restricts_ambient_plugin_sources():
         return Path(env_override)
     return Path(__file__).resolve().parent.parent / "plugins"
 
@@ -1210,6 +1222,8 @@ class PluginManager:
     def _discover_and_load_inner(self) -> None:
         """The actual discovery sweep — see :meth:`discover_and_load`."""
         manifests: List[PluginManifest] = []
+        bundled_only = bundled_only_plugin_sources()
+        trusted_installed = trusted_installed_plugin_sources()
 
         # 1. Bundled plugins (<repo>/plugins/<name>/)
         #
@@ -1239,29 +1253,52 @@ class PluginManager:
         logger.debug("  bundled/platforms: %d manifest(s)", len(bundled_platforms))
         manifests.extend(bundled_platforms)
 
-        # 2. User plugins (~/.hermes/plugins/)
-        user_dir = get_hermes_home() / "plugins"
-        logger.debug("Scanning user plugins: %s", user_dir)
-        user_manifests = self._scan_directory(user_dir, source="user")
-        logger.debug("  user: %d manifest(s)", len(user_manifests))
-        manifests.extend(user_manifests)
-
-        # 3. Project plugins (./.hermes/plugins/)
-        if _env_enabled("HERMES_ENABLE_PROJECT_PLUGINS"):
-            project_dir = Path.cwd() / ".hermes" / "plugins"
-            logger.debug("Scanning project plugins: %s", project_dir)
-            project_manifests = self._scan_directory(project_dir, source="project")
-            logger.debug("  project: %d manifest(s)", len(project_manifests))
-            manifests.extend(project_manifests)
-        else:
-            logger.debug(
-                "Project plugins disabled (set HERMES_ENABLE_PROJECT_PLUGINS=1 to enable)"
+        if bundled_only:
+            # Managed workers use this boundary to make plugin identity a
+            # property of the installed Hermes artifact.  Do not even parse
+            # manifests from ambient HERMES_HOME/project paths or enumerate
+            # entry points: a collision must never get a chance to replace a
+            # bundled implementation or execute import-time code.
+            logger.info(
+                "HERMES_PLUGIN_SOURCE_POLICY=bundled_only — non-bundled "
+                "plugin discovery disabled"
             )
+        elif trusted_installed:
+            # The managed runtime may install first-party integration plugins
+            # as immutable Python distributions.  Only entry points whose
+            # distribution and target are rooted in a root-owned,
+            # non-writable install tree are eligible.
+            logger.info(
+                "HERMES_PLUGIN_SOURCE_POLICY=trusted_installed — ambient "
+                "plugin discovery disabled; scanning trusted entry points"
+            )
+            ep_manifests = self._scan_entry_points(trusted_installed_only=True)
+            logger.debug("  trusted entrypoints: %d manifest(s)", len(ep_manifests))
+            manifests.extend(ep_manifests)
+        else:
+            # 2. User plugins (~/.hermes/plugins/)
+            user_dir = get_hermes_home() / "plugins"
+            logger.debug("Scanning user plugins: %s", user_dir)
+            user_manifests = self._scan_directory(user_dir, source="user")
+            logger.debug("  user: %d manifest(s)", len(user_manifests))
+            manifests.extend(user_manifests)
 
-        # 4. Pip / entry-point plugins
-        ep_manifests = self._scan_entry_points()
-        logger.debug("  entrypoints: %d manifest(s)", len(ep_manifests))
-        manifests.extend(ep_manifests)
+            # 3. Project plugins (./.hermes/plugins/)
+            if _env_enabled("HERMES_ENABLE_PROJECT_PLUGINS"):
+                project_dir = Path.cwd() / ".hermes" / "plugins"
+                logger.debug("Scanning project plugins: %s", project_dir)
+                project_manifests = self._scan_directory(project_dir, source="project")
+                logger.debug("  project: %d manifest(s)", len(project_manifests))
+                manifests.extend(project_manifests)
+            else:
+                logger.debug(
+                    "Project plugins disabled (set HERMES_ENABLE_PROJECT_PLUGINS=1 to enable)"
+                )
+
+            # 4. Pip / entry-point plugins
+            ep_manifests = self._scan_entry_points()
+            logger.debug("  entrypoints: %d manifest(s)", len(ep_manifests))
+            manifests.extend(ep_manifests)
 
         # Load each manifest (skip user-disabled plugins).
         # Later sources override earlier ones on key collision — user
@@ -1538,7 +1575,11 @@ class PluginManager:
     # Entry-point scanning
     # -----------------------------------------------------------------------
 
-    def _scan_entry_points(self) -> List[PluginManifest]:
+    def _scan_entry_points(
+        self,
+        *,
+        trusted_installed_only: bool = False,
+    ) -> List[PluginManifest]:
         """Check ``importlib.metadata`` for pip-installed plugins."""
         manifests: List[PluginManifest] = []
         try:
@@ -1552,6 +1593,13 @@ class PluginManager:
                 group_eps = [ep for ep in eps if ep.group == ENTRY_POINTS_GROUP]
 
             for ep in group_eps:
+                if trusted_installed_only and not self._entry_point_is_root_owned(ep):
+                    logger.warning(
+                        "Skipping non-root-owned Hermes entry point %r under "
+                        "trusted_installed source policy",
+                        getattr(ep, "name", "<unknown>"),
+                    )
+                    continue
                 manifest = PluginManifest(
                     name=ep.name,
                     source="entrypoint",
@@ -1563,6 +1611,87 @@ class PluginManager:
             logger.debug("Entry-point scan failed: %s", exc)
 
         return manifests
+
+    @staticmethod
+    def _root_owned_nonwritable_path(path: Path) -> bool:
+        """Require *path* and its ancestors to be immutable to non-root users."""
+
+        if os.name != "posix":
+            return False
+        try:
+            current = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return False
+        while True:
+            try:
+                metadata = current.stat()
+            except OSError:
+                return False
+            if metadata.st_uid != 0 or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False
+            parent = current.parent
+            if parent == current:
+                return True
+            current = parent
+
+    @classmethod
+    def _entry_point_is_root_owned(cls, entry_point: Any) -> bool:
+        """Validate an entry point's distribution root and import target.
+
+        Merely finding an entry point in the process environment is not a
+        trust signal: user-site and writable virtualenv distributions expose
+        the same metadata API.  Resolve the declared module through the owning
+        distribution's file manifest and require both the distribution root
+        and concrete module file to live in a root-owned, non-group/world-
+        writable path chain.  Missing provenance fails closed.
+        """
+
+        distribution = getattr(entry_point, "dist", None)
+        if distribution is None:
+            return False
+        try:
+            distribution_root = Path(distribution.locate_file(""))
+            files = list(distribution.files or [])
+        except Exception:
+            return False
+        if not cls._root_owned_nonwritable_path(distribution_root):
+            return False
+        metadata_root = getattr(distribution, "_path", None)
+        if metadata_root is None or not cls._root_owned_nonwritable_path(
+            Path(metadata_root)
+        ):
+            return False
+        entry_points_metadata = Path(metadata_root) / "entry_points.txt"
+        if entry_points_metadata.exists() and not cls._root_owned_nonwritable_path(
+            entry_points_metadata
+        ):
+            return False
+
+        module_name = str(getattr(entry_point, "value", "") or "").split(":", 1)[0]
+        module_name = module_name.strip().split("[", 1)[0].strip()
+        if not module_name or any(not segment for segment in module_name.split(".")):
+            return False
+        module_path = "/".join(module_name.split("."))
+        module_parent, _, module_leaf = module_path.rpartition("/")
+        target_paths: list[Path] = []
+        for item in files:
+            relative = str(item).replace("\\", "/").lstrip("./")
+            is_module = relative == module_path + ".py"
+            is_package = relative == module_path + "/__init__.py"
+            item_parent, _, item_name = relative.rpartition("/")
+            is_extension = (
+                item_parent == module_parent
+                and item_name.startswith(module_leaf + ".")
+                and item_name.lower().endswith((".so", ".pyd", ".dll", ".dylib"))
+            )
+            if is_module or is_package or is_extension:
+                try:
+                    target_paths.append(Path(distribution.locate_file(item)))
+                except Exception:
+                    return False
+        if not target_paths:
+            return False
+        return all(cls._root_owned_nonwritable_path(path) for path in target_paths)
 
     # -----------------------------------------------------------------------
     # Loading
@@ -1696,7 +1825,32 @@ class PluginManager:
 
         for ep in group_eps:
             if ep.name == manifest.name:
-                return ep.load()
+                if (
+                    trusted_installed_plugin_sources()
+                    and not self._entry_point_is_root_owned(ep)
+                ):
+                    raise ImportError(
+                        f"Entry point '{manifest.name}' is not from a trusted "
+                        "root-owned installation"
+                    )
+                loaded = ep.load()
+                if isinstance(loaded, types.ModuleType):
+                    return loaded
+                if callable(loaded):
+                    # Standard Python entry points commonly target
+                    # ``package.module:register`` and therefore load the
+                    # registration callable rather than its module. Normalize
+                    # that conventional form to the module-shaped plugin
+                    # contract used by the directory loader.
+                    module = types.ModuleType(
+                        f"{_NS_PARENT}.entrypoint__{manifest.name.replace('-', '_')}"
+                    )
+                    module.register = loaded  # type: ignore[attr-defined]
+                    return module
+                raise ImportError(
+                    f"Entry point '{manifest.name}' did not load a module or "
+                    "registration callable"
+                )
 
         raise ImportError(
             f"Entry point '{manifest.name}' not found in group '{ENTRY_POINTS_GROUP}'"

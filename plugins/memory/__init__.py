@@ -12,6 +12,9 @@ precedence.
 Only ONE provider can be active at a time, selected via
 ``memory.provider`` in config.yaml.
 
+Under either restricted ``HERMES_PLUGIN_SOURCE_POLICY`` mode, user-installed
+provider directories are excluded from discovery and resolution.
+
 Usage:
     from plugins.memory import discover_memory_providers, load_memory_provider
 
@@ -29,6 +32,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 from hermes_cli.config import cfg_get
+from hermes_cli.plugin_source_policy import restricts_ambient_plugin_sources
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,8 @@ def _register_synthetic_package(name: str, search_locations: List[str]) -> None:
 
 def _get_user_plugins_dir() -> Optional[Path]:
     """Return ``$HERMES_HOME/plugins/`` or None if unavailable."""
+    if restricts_ambient_plugin_sources():
+        return None
     try:
         from hermes_constants import get_hermes_home
         d = get_hermes_home() / "plugins"
