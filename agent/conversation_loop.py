@@ -31,7 +31,7 @@ from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.display import KawaiiSpinner
 from agent.error_classifier import FailoverReason, classify_api_error
 from agent.iteration_budget import IterationBudget
-from agent.turn_context import build_turn_context
+from agent.turn_context import _latest_user_message_index, build_turn_context
 from agent.turn_retry_state import TurnRetryState
 from agent.memory_manager import build_memory_context_block
 from agent.message_sanitization import (
@@ -574,7 +574,15 @@ def run_conversation(
     effective_task_id = _ctx.effective_task_id
     turn_id = _ctx.turn_id
     current_turn_user_idx = _ctx.current_turn_user_idx
+    plugin_context_user_idx = _ctx.plugin_context_user_idx
+    plugin_context_user_message = (
+        messages[plugin_context_user_idx]
+        if isinstance(plugin_context_user_idx, int)
+        and 0 <= plugin_context_user_idx < len(messages)
+        else None
+    )
     agent._required_final_tool_current_turn_start = current_turn_user_idx
+    resume_mode = _ctx.resume_mode
     repair_mode = _ctx.repair_mode
     _should_review_memory = _ctx.should_review_memory
     _plugin_user_context = _ctx.plugin_user_context
@@ -834,22 +842,50 @@ def run_conversation(
                 agent.session_id or "-",
             )
 
+        # A resume targets a historical user row rather than the current turn
+        # (there is no new user turn). Sequence repair and context compression
+        # can compact indexes between iterations, so resolve that ephemeral
+        # target from the current working list before every provider request.
+        # Keep ``current_turn_user_idx`` untouched: it is also the typed final
+        # receipt lineage boundary and must remain ``None`` on resume.
+        if resume_mode:
+            if not (
+                isinstance(plugin_context_user_idx, int)
+                and 0 <= plugin_context_user_idx < len(messages)
+                and messages[plugin_context_user_idx] is plugin_context_user_message
+            ):
+                plugin_context_user_idx = next(
+                    (
+                        idx
+                        for idx, message in enumerate(messages)
+                        if message is plugin_context_user_message
+                    ),
+                    None,
+                )
+                if plugin_context_user_idx is None:
+                    plugin_context_user_idx = _latest_user_message_index(messages)
+                    plugin_context_user_message = (
+                        messages[plugin_context_user_idx]
+                        if plugin_context_user_idx is not None
+                        else None
+                    )
+
         api_messages = []
         for idx, msg in enumerate(messages):
             api_msg = msg.copy()
 
-            # Inject ephemeral context into the current turn's user message.
+            # Inject ephemeral context into the logical turn's user message.
             # Sources: memory manager prefetch + plugin pre_llm_call hooks
             # with target="user_message" (the default).  Both are
             # API-call-time only — the original message in `messages` is
             # never mutated, so nothing leaks into session persistence.
-            if idx == current_turn_user_idx and msg.get("role") == "user":
+            if msg.get("role") == "user":
                 _injections = []
-                if _ext_prefetch_cache:
+                if idx == current_turn_user_idx and _ext_prefetch_cache:
                     _fenced = build_memory_context_block(_ext_prefetch_cache)
                     if _fenced:
                         _injections.append(_fenced)
-                if _plugin_user_context:
+                if idx == plugin_context_user_idx and _plugin_user_context:
                     _injections.append(_plugin_user_context)
                 if _injections:
                     _base = api_msg.get("content", "")

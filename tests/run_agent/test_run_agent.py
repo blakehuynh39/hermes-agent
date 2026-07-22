@@ -2160,6 +2160,105 @@ class TestExecuteToolCalls:
         assert result["repair_mode"] is True
         assert result["messages"][-1]["content"] == "{\"final_answer\":\"fixed\"}"
 
+    def test_external_resume_plugin_context_is_api_only_and_keeps_lineage(self, agent):
+        plugin_context = "<task-context>authoritative Slack thread</task-context>"
+        tool_call = _mock_tool_call(
+            name="db_read_query",
+            arguments='{"sql":"select 1"}',
+            call_id="db-call-1",
+        )
+        agent.valid_tool_names.add("db_read_query")
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[tool_call],
+            ),
+            _mock_response(
+                content="The query uses the wrong column name.",
+                finish_reason="stop",
+            ),
+        ]
+        persisted = []
+
+        def capture_persist(messages, conversation_history=None):
+            persisted.append(json.loads(json.dumps(messages)))
+
+        def invoke_hook_result(event, **kwargs):
+            if event == "pre_llm_call":
+                return [{"context": plugin_context}]
+            return []
+
+        with (
+            patch(
+                "hermes_cli.plugins.invoke_hook",
+                side_effect=invoke_hook_result,
+            ) as invoke_hook,
+            patch.object(agent, "_persist_session", side_effect=capture_persist),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch(
+                "tools.registry.registry.is_external_pause_tool",
+                side_effect=lambda name: name == "db_read_query",
+            ),
+            patch(
+                "run_agent.handle_function_call",
+                side_effect=ExternalToolPending({
+                    "external_tool_pause_id": "etpause-1",
+                    "tool_call_id": "db-call-1",
+                    "tool_name": "db_read_query",
+                }),
+            ),
+        ):
+            paused = agent.run_conversation(
+                "debug the root-thread database error",
+                task_id="resume-task",
+            )
+            result = agent.resume_with_tool_result(
+                session_id=agent.session_id,
+                tool_call_id="db-call-1",
+                tool_name="db_read_query",
+                content='{"rows":[{"column":"campaign_name"}]}',
+                conversation_history=paused["messages"],
+                task_id="resume-task",
+            )
+
+        pre_llm_calls = [
+            call
+            for call in invoke_hook.call_args_list
+            if call.args and call.args[0] == "pre_llm_call"
+        ]
+        assert len(pre_llm_calls) == 2
+        assert [call.kwargs["resume_mode"] for call in pre_llm_calls] == [False, True]
+        assert pre_llm_calls[1].kwargs["is_first_turn"] is False
+        assert pre_llm_calls[1].kwargs["user_message"] == (
+            "debug the root-thread database error"
+        )
+        provider_calls = agent.client.chat.completions.create.call_args_list
+        assert len(provider_calls) == 2
+        sent_user_messages = [
+            next(
+                msg
+                for msg in call.kwargs["messages"]
+                if msg.get("role") == "user"
+                and "debug the root-thread" in str(msg.get("content"))
+            )
+            for call in provider_calls
+        ]
+        expected_api_user_content = (
+            "debug the root-thread database error\n\n" + plugin_context
+        )
+        assert sent_user_messages[0]["content"] == expected_api_user_content
+        # Re-inject the same bytes into the same historical user row so the
+        # provider's cached prefix stays stable across the external pause.
+        assert sent_user_messages[1]["content"] == sent_user_messages[0]["content"]
+        assert plugin_context not in repr(paused["messages"])
+        assert plugin_context not in repr(result["messages"])
+        assert plugin_context not in repr(persisted)
+        # Resume context has its own ephemeral target; no synthetic current
+        # user index is created for typed final-tool receipt lineage.
+        assert agent._required_final_tool_current_turn_start is None
+
     def test_single_tool_executed(self, agent):
         tc = _mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id="c1")
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])

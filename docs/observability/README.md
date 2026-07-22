@@ -104,12 +104,13 @@ These hooks frame the user turn, not individual provider API attempts:
 
 | Hook | When it fires |
 | --- | --- |
-| `pre_llm_call` | Before the tool loop begins for a user turn. |
+| `pre_llm_call` | Before the tool loop begins for a user turn or external-tool continuation. |
 | `post_llm_call` | After the turn completes with final assistant output. |
 
 Common `pre_llm_call` fields include `session_id`, `turn_id`,
 `user_message`, `conversation_history`, `is_first_turn`, `model`, `platform`,
-and `sender_id`.
+`sender_id`, and `resume_mode`. `resume_mode` is true when Hermes is continuing
+the same logical user request with a host-owned external tool result.
 
 Common `post_llm_call` fields include `session_id`, `turn_id`,
 `user_message`, `assistant_response`, `conversation_history`, `model`, and

@@ -34,6 +34,20 @@ from agent.model_metadata import estimate_request_tokens_rough
 logger = logging.getLogger(__name__)
 
 
+def _latest_user_message_index(messages: List[Dict[str, Any]]) -> Optional[int]:
+    """Return the most recent user-message row, if one exists."""
+
+    return next(
+        (
+            idx
+            for idx in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[idx], dict)
+            and messages[idx].get("role") == "user"
+        ),
+        None,
+    )
+
+
 def _compression_made_progress(
     orig_len: int, new_len: int, orig_tokens: int, new_tokens: int
 ) -> bool:
@@ -76,6 +90,12 @@ class TurnContext:
     turn_id: str
     # Index of the current user turn within ``messages``.
     current_turn_user_idx: Optional[int]
+    # User message that receives ephemeral ``pre_llm_call`` plugin context.
+    # This is deliberately separate from ``current_turn_user_idx``: an
+    # external-tool resume continues the latest historical user turn without
+    # creating a new one, while typed final-tool receipt lineage must continue
+    # to see ``current_turn_user_idx`` as ``None``.
+    plugin_context_user_idx: Optional[int]
     # True when resuming a host-owned external tool result instead of adding a user turn.
     resume_mode: bool = False
     # True when sending API-only repair instructions instead of adding a user turn.
@@ -281,15 +301,18 @@ def build_turn_context(
     if resume_mode:
         agent._append_external_tool_resume_result(messages, resume_tool_result or {})
         current_turn_user_idx = None
+        plugin_context_user_idx = None
         agent._persist_user_message_idx = None
     elif repair_mode:
         current_turn_user_idx = None
+        plugin_context_user_idx = None
         agent._persist_user_message_idx = None
     else:
         # Add user message.
         user_msg = {"role": "user", "content": user_message}
         messages.append(user_msg)
         current_turn_user_idx = len(messages) - 1
+        plugin_context_user_idx = current_turn_user_idx
         agent._persist_user_message_idx = current_turn_user_idx
 
     # Persistence below happens before control returns to the conversation
@@ -395,18 +418,28 @@ def build_turn_context(
                 if not _compressor.should_compress(_preflight_tokens):
                     break
 
+    # Compression may replace a historical prefix and therefore change its
+    # indexes. Resolve the resume-only API injection target from the working
+    # list, without turning it into a synthetic current user turn.
+    if resume_mode:
+        plugin_context_user_idx = _latest_user_message_index(messages)
+
     # Plugin hook: pre_llm_call (context injected into user message, not system prompt).
     plugin_user_context = ""
     try:
         from hermes_cli.plugins import invoke_hook as _invoke_hook
-        _pre_results = [] if (resume_mode or repair_mode) else _invoke_hook(
+        _hook_user_message = original_user_message
+        if resume_mode and plugin_context_user_idx is not None:
+            _hook_user_message = messages[plugin_context_user_idx].get("content", "")
+        _pre_results = [] if repair_mode else _invoke_hook(
             "pre_llm_call",
             session_id=agent.session_id,
             task_id=effective_task_id,
             turn_id=turn_id,
-            user_message=original_user_message,
+            user_message=_hook_user_message,
             conversation_history=list(messages),
-            is_first_turn=(not bool(conversation_history)),
+            is_first_turn=(not resume_mode and not bool(conversation_history)),
+            resume_mode=resume_mode,
             model=agent.model,
             platform=getattr(agent, "platform", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
@@ -464,6 +497,7 @@ def build_turn_context(
         effective_task_id=effective_task_id,
         turn_id=turn_id,
         current_turn_user_idx=current_turn_user_idx,
+        plugin_context_user_idx=plugin_context_user_idx,
         resume_mode=resume_mode,
         repair_mode=repair_mode,
         should_review_memory=should_review_memory,

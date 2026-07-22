@@ -8,6 +8,7 @@ confirm the prologue produces the right ``TurnContext`` and applies the
 
 from __future__ import annotations
 
+import copy
 import types
 from unittest.mock import patch
 
@@ -71,6 +72,7 @@ class _FakeAgent:
         self._invalid_tool_retries = -1
         self._vision_supported = None
         self._persist_calls = 0
+        self._persisted_messages = []
 
     # --- methods the prologue calls ---
     def _ensure_db_session(self):
@@ -94,8 +96,17 @@ class _FakeAgent:
     def _safe_print(self, *_a, **_k):
         pass
 
-    def _persist_session(self, *_a, **_k):
+    def _persist_session(self, messages, *_a, **_k):
         self._persist_calls += 1
+        self._persisted_messages.append(copy.deepcopy(messages))
+
+    def _append_external_tool_resume_result(self, messages, resume_tool_result):
+        messages.append({
+            "role": "tool",
+            "name": resume_tool_result.get("tool_name", ""),
+            "content": resume_tool_result.get("content", ""),
+            "tool_call_id": resume_tool_result.get("tool_call_id", ""),
+        })
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +151,77 @@ def test_returns_turn_context_with_user_message_appended():
     # The user turn was appended and indexed.
     assert ctx.messages[-1] == {"role": "user", "content": "hello"}
     assert ctx.current_turn_user_idx == len(ctx.messages) - 1
+    assert ctx.plugin_context_user_idx == ctx.current_turn_user_idx
     assert ctx.active_system_prompt == "SYSTEM"
+
+
+def test_external_resume_reinjects_plugin_context_into_latest_historical_user():
+    agent = _FakeAgent()
+    history = [
+        {"role": "user", "content": "older request"},
+        {"role": "assistant", "content": "older answer"},
+        {"role": "user", "content": "debug the database failure"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "db-call-1",
+                "type": "function",
+                "function": {"name": "db_read_query", "arguments": "{}"},
+            }],
+        },
+    ]
+
+    with patch(
+        "hermes_cli.plugins.invoke_hook",
+        return_value=[{"context": "<task-context>root thread</task-context>"}],
+    ) as invoke_hook:
+        ctx = _build(
+            agent,
+            conversation_history=history,
+            resume_tool_result={
+                "tool_call_id": "db-call-1",
+                "tool_name": "db_read_query",
+                "content": '{"rows": []}',
+            },
+        )
+
+    invoke_hook.assert_called_once()
+    assert invoke_hook.call_args.kwargs["user_message"] == "debug the database failure"
+    assert invoke_hook.call_args.kwargs["resume_mode"] is True
+    assert ctx.plugin_user_context == "<task-context>root thread</task-context>"
+    assert ctx.plugin_context_user_idx == 2
+    # A resume is not a new logical user turn. In particular, do not move the
+    # typed final-tool lineage boundary merely to obtain an injection target.
+    assert ctx.current_turn_user_idx is None
+    assert agent._required_final_tool_current_turn_start is None
+    assert ctx.messages[-1] == {
+        "role": "tool",
+        "name": "db_read_query",
+        "content": '{"rows": []}',
+        "tool_call_id": "db-call-1",
+    }
+    assert "<task-context>" not in repr(ctx.messages)
+    assert "<task-context>" not in repr(agent._persisted_messages)
+
+
+def test_repair_continuation_still_skips_pre_llm_context_hook():
+    agent = _FakeAgent()
+    history = [
+        {"role": "user", "content": "return JSON"},
+        {"role": "assistant", "content": "draft"},
+    ]
+
+    with patch("hermes_cli.plugins.invoke_hook") as invoke_hook:
+        ctx = _build(
+            agent,
+            conversation_history=history,
+            repair_instruction="repair the response",
+        )
+
+    invoke_hook.assert_not_called()
+    assert ctx.plugin_context_user_idx is None
+    assert ctx.plugin_user_context == ""
 
 
 def test_applies_agent_side_effects():
@@ -258,4 +339,3 @@ def test_between_turns_refresh_no_churn_when_unchanged():
         _build(agent)
 
     assert agent.tools is same  # not replaced → no churn
-

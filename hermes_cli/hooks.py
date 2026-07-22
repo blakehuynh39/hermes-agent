@@ -131,6 +131,7 @@ _DEFAULT_PAYLOADS = {
         "user_message": "What is the weather?",
         "conversation_history": [],
         "is_first_turn": True,
+        "resume_mode": False,
         "model": "gpt-4",
         "platform": "cli",
     },
