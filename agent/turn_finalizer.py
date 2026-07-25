@@ -57,7 +57,18 @@ def finalize_turn(
     """
     from agent.conversation_loop import logger
 
-    if final_response is None and (
+    # Resolve typed completion before generic budget handling. A verified
+    # commit receipt is authoritative even when its separately reserved API
+    # call makes api_call_count exceed max_iterations. No other response gets
+    # this override.
+    _verified_final_tool_receipt = None
+    if getattr(agent, "required_final_tool_contract", None):
+        _verified_final_tool_receipt = agent._find_required_final_tool_receipt(
+            messages
+        )
+    _typed_final_tool_completed = _verified_final_tool_receipt is not None
+
+    if final_response is None and not _typed_final_tool_completed and (
         api_call_count >= agent.max_iterations
         or agent.iteration_budget.remaining <= 0
     ):
@@ -130,7 +141,7 @@ def finalize_turn(
 
     # Determine if conversation completed successfully
     normal_text_response = str(_turn_exit_reason).startswith("text_response(")
-    completed = (
+    completed = _typed_final_tool_completed or (
         final_response is not None
         and not failed
         and (
@@ -155,11 +166,7 @@ def finalize_turn(
     # A verified typed commit is the privacy and authority boundary. Replace
     # the live transcript before *any* durable or observer surface sees it;
     # the canonical authored Markdown lives only in the committed artifact.
-    _verified_final_tool_receipt = None
     if getattr(agent, "required_final_tool_contract", None):
-        _verified_final_tool_receipt = agent._find_required_final_tool_receipt(
-            messages
-        )
         if _verified_final_tool_receipt is not None:
             final_response = TYPED_FINAL_TOOL_ACKNOWLEDGEMENT
             messages = sanitize_typed_final_tool_messages(

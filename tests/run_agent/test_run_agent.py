@@ -4045,6 +4045,302 @@ class TestRunConversation:
         assert "PRIVATE_GITHUB_BODY_42" not in serialized_hook_history
         assert "PRIVATE_MODEL_FINAL_PROSE_42" not in serialized_hook_history
 
+    def test_typed_required_final_tool_uses_reserved_call_after_max_iterations(
+        self,
+        agent,
+    ):
+        self._setup_agent(agent)
+        agent.max_iterations = 1
+        agent.tools = _make_tool_defs("rsi_review_submit")
+        agent.valid_tool_names = {"rsi_review_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:reserved",
+        }
+        agent.required_final_tool_names = ["rsi_review_submit"]
+        agent._required_final_tool_name_set = {"rsi_review_submit"}
+        agent.required_final_tool_max_attempts = 1
+
+        commit_call = _mock_tool_call(
+            name="rsi_review_submit",
+            arguments=json.dumps(
+                {
+                    "batch_version": 1,
+                    "report_markdown": "# Review",
+                    "decisions": [],
+                }
+            ),
+            call_id="reserved-commit-1",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="The review is complete.", finish_reason="stop"),
+            _mock_response(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[commit_call],
+            ),
+        ]
+        receipt = {
+            "kind": "review_batch_commit",
+            "scope_id": "review-batch:reserved",
+            "receipt_id": "receipt-reserved",
+            "report_artifact_id": "report:reserved",
+            "report_sha256": "b" * 64,
+        }
+
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                return_value=json.dumps(
+                    {"status": "ok", "completion_receipt": receipt}
+                ),
+            ),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("review every PR")
+
+        assert len(agent.client.chat.completions.create.call_args_list) == 2
+        assert result["api_calls"] == 2
+        assert result["completed"] is True
+        assert result["required_final_tool_receipt"] == receipt
+        assert result["final_response"] == "Committed."
+        assert agent.iteration_budget.used == 1
+        reserved_tools = agent.client.chat.completions.create.call_args_list[1].kwargs[
+            "tools"
+        ]
+        assert [item["function"]["name"] for item in reserved_tools] == [
+            "rsi_review_submit"
+        ]
+
+    def test_typed_reserved_final_tool_cannot_dispatch_research_tool(self, agent):
+        self._setup_agent(agent)
+        agent.max_iterations = 1
+        agent.tools = _make_tool_defs("web_search", "rsi_review_submit")
+        agent.valid_tool_names = {"web_search", "rsi_review_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:commit-only",
+        }
+        agent.required_final_tool_names = ["rsi_review_submit"]
+        agent._required_final_tool_name_set = {"rsi_review_submit"}
+        agent.required_final_tool_max_attempts = 1
+        forbidden_call = _mock_tool_call(
+            name="web_search",
+            arguments='{"query":"one more thing"}',
+            call_id="forbidden-research",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="The review is complete.", finish_reason="stop"),
+            _mock_response(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[forbidden_call],
+            ),
+        ]
+
+        with (
+            patch("run_agent.handle_function_call") as handle_function_call,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("review every PR")
+
+        handle_function_call.assert_not_called()
+        reserved_tools = agent.client.chat.completions.create.call_args_list[1].kwargs[
+            "tools"
+        ]
+        # Keep the provider tool schema byte-stable for prompt caching. The
+        # execution fence, not a mid-turn schema swap, denies research.
+        assert [item["function"]["name"] for item in reserved_tools] == [
+            "web_search",
+            "rsi_review_submit",
+        ]
+        assert result["completed"] is False
+        assert result["failed"] is True
+        assert result["termination_reason"] == "required_final_tool_missing"
+
+    def test_typed_reserved_final_tool_rejects_inexact_receipt_and_stays_bounded(
+        self,
+        agent,
+    ):
+        self._setup_agent(agent)
+        agent.max_iterations = 1
+        agent.tools = _make_tool_defs("rsi_review_submit")
+        agent.valid_tool_names = {"rsi_review_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:expected",
+        }
+        agent.required_final_tool_names = ["rsi_review_submit"]
+        agent._required_final_tool_name_set = {"rsi_review_submit"}
+        agent.required_final_tool_max_attempts = 1
+
+        commit_call = _mock_tool_call(
+            name="rsi_review_submit",
+            arguments=json.dumps(
+                {
+                    "batch_version": 1,
+                    "report_markdown": "# Review",
+                    "decisions": [],
+                }
+            ),
+            call_id="wrong-scope-commit",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="The review is complete.", finish_reason="stop"),
+            _mock_response(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[commit_call],
+            ),
+        ]
+        wrong_receipt = {
+            "kind": "review_batch_commit",
+            "scope_id": "review-batch:wrong",
+            "receipt_id": "receipt-wrong",
+        }
+
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                return_value=json.dumps(
+                    {"status": "ok", "completion_receipt": wrong_receipt}
+                ),
+            ),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("review every PR")
+
+        assert len(agent.client.chat.completions.create.call_args_list) == 2
+        assert result["api_calls"] == 2
+        assert result["completed"] is False
+        assert result["failed"] is True
+        assert result["termination_reason"] == "required_final_tool_missing"
+        assert "required_final_tool_receipt" not in result
+        assert agent.iteration_budget.used == 1
+
+    def test_legacy_required_final_tool_does_not_get_reserved_call(self, agent):
+        self._setup_agent(agent)
+        agent.max_iterations = 1
+        agent.required_final_tool_names = ["rsi_slack_message_post"]
+        agent._required_final_tool_name_set = {"rsi_slack_message_post"}
+        agent.required_final_tool_max_attempts = 1
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="Draft answer",
+            finish_reason="stop",
+        )
+
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("answer in Slack")
+
+        assert len(agent.client.chat.completions.create.call_args_list) == 1
+        assert result["api_calls"] == 1
+        assert result["completed"] is False
+        assert result["termination_reason"] == "required_final_tool_missing"
+        assert agent.iteration_budget.used == 1
+
+    def test_typed_commit_reserve_runs_after_final_normal_tool_result(
+        self,
+        agent,
+    ):
+        self._setup_agent(agent)
+        agent.max_iterations = 1
+        agent.tools = _make_tool_defs("web_search", "rsi_review_submit")
+        agent.valid_tool_names = {"web_search", "rsi_review_submit"}
+        agent.required_final_tool_contract = {
+            "tool_name": "rsi_review_submit",
+            "receipt_kind": "review_batch_commit",
+            "scope_id": "review-batch:tool-result",
+        }
+        agent.required_final_tool_names = ["rsi_review_submit"]
+        agent._required_final_tool_name_set = {"rsi_review_submit"}
+        agent.required_final_tool_max_attempts = 1
+
+        evidence_call = _mock_tool_call(
+            name="web_search",
+            arguments='{"query":"evidence"}',
+            call_id="evidence-1",
+        )
+        commit_call = _mock_tool_call(
+            name="rsi_review_submit",
+            arguments=json.dumps(
+                {
+                    "batch_version": 1,
+                    "report_markdown": "# Review",
+                    "decisions": [],
+                }
+            ),
+            call_id="tool-result-commit",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[evidence_call],
+            ),
+            _mock_response(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=[commit_call],
+            ),
+        ]
+        receipt = {
+            "kind": "review_batch_commit",
+            "scope_id": "review-batch:tool-result",
+            "receipt_id": "receipt-tool-result",
+            "report_artifact_id": "report:tool-result",
+            "report_sha256": "c" * 64,
+        }
+
+        def _handle_function_call(name, *args, **kwargs):
+            if name == "rsi_review_submit":
+                return json.dumps(
+                    {"status": "ok", "completion_receipt": receipt}
+                )
+            return json.dumps({"results": ["evidence"]})
+
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                side_effect=_handle_function_call,
+            ),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("review every PR")
+
+        assert len(agent.client.chat.completions.create.call_args_list) == 2
+        assert result["completed"] is True
+        assert result["required_final_tool_receipt"] == receipt
+        assert agent.iteration_budget.used == 1
+
+        commit_request_messages = (
+            agent.client.chat.completions.create.call_args_list[1]
+            .kwargs["messages"]
+        )
+        assert commit_request_messages[-1]["role"] == "user"
+        assert "normal reasoning budget is exhausted" in (
+            commit_request_messages[-1]["content"]
+        )
+        assert any(
+            message.get("role") == "tool"
+            and message.get("tool_call_id") == "evidence-1"
+            for message in commit_request_messages
+        )
+
     def test_workflow_outcome_body_is_opaque_on_every_durable_surface(
         self,
         agent,
