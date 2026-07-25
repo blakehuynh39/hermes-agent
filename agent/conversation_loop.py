@@ -601,6 +601,11 @@ def run_conversation(
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
     external_tool_pending_payload = None
     required_final_tool_attempts = 0
+    # Typed final-tool contracts are commit protocols, not ordinary agent
+    # work.  A repair nudge grants exactly one bounded commit attempt even if
+    # the normal reasoning budget has just been exhausted.  Legacy required
+    # tools keep using the ordinary iteration budget.
+    typed_final_tool_repair_pending = False
     # A typed final-tool receipt is valid only when it descends from a tool
     # call made during this turn.  Reset both lineage and cached receipt so a
     # prior session/turn can never satisfy the current obligation.
@@ -636,11 +641,12 @@ def run_conversation(
         }
 
     def _append_required_final_tool_repair(
-        draft_response: str,
-        assistant_message: Any,
-        finish_reason: str,
+        draft_response: str = "",
+        assistant_message: Any = None,
+        finish_reason: str = "stop",
     ) -> bool:
         nonlocal required_final_tool_attempts
+        nonlocal typed_final_tool_repair_pending
         if (
             not getattr(agent, "required_final_tool_names", None)
             or agent._has_required_final_tool_delivery(messages)
@@ -650,20 +656,60 @@ def run_conversation(
             return False
 
         required_final_tool_attempts += 1
-        draft_msg = agent._build_assistant_message(assistant_message, finish_reason)
         draft_text = agent._strip_think_blocks(str(draft_response or "")).strip()
-        if draft_text:
-            draft_msg["content"] = draft_text
-        draft_msg["_required_final_tool_synthetic"] = True
-        messages.append(draft_msg)
-        messages.append({
-            "role": "user",
-            "content": agent._required_final_tool_repair_message(
+        if assistant_message is not None:
+            draft_msg = agent._build_assistant_message(
+                assistant_message,
+                finish_reason,
+            )
+            if draft_text:
+                draft_msg["content"] = draft_text
+            draft_msg["_required_final_tool_synthetic"] = True
+            messages.append(draft_msg)
+            repair_message = agent._required_final_tool_repair_message(
                 draft_text,
                 required_final_tool_attempts,
-            ),
+            )
+        else:
+            # The normal budget can end immediately after a useful tool result,
+            # before the model has authored final prose.  Preserve provider role
+            # alternation and ask only for the already-required commit; this
+            # grant must not reopen research or general tool use.
+            if messages and messages[-1].get("role") == "user":
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "The completed work is ready for its required commit.",
+                        "_required_final_tool_synthetic": True,
+                    }
+                )
+            tool_list = ", ".join(agent.required_final_tool_names)
+            repair_parts = [
+                "[System: The normal reasoning budget is exhausted, but this session still requires its typed final commit.]",
+                f"Required final tool(s): {tool_list}.",
+                (
+                    f"Attempt {required_final_tool_attempts} of "
+                    f"{agent.required_final_tool_max_attempts}."
+                ),
+                (
+                    "Use the completed work and tool results above as the source "
+                    "of truth. Call exactly one appropriate required final tool "
+                    "now. Do not perform new research or call any other tool."
+                ),
+            ]
+            custom = str(
+                getattr(agent, "required_final_tool_instruction", "") or ""
+            ).strip()
+            if custom:
+                repair_parts.append(custom)
+            repair_message = "\n".join(repair_parts)
+        messages.append({
+            "role": "user",
+            "content": repair_message,
             "_required_final_tool_synthetic": True,
         })
+        if getattr(agent, "required_final_tool_contract", None):
+            typed_final_tool_repair_pending = True
         logger.info(
             "Final response missing required final tool delivery; "
             "nudging model to call required tool (%d/%d)",
@@ -693,7 +739,39 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
-    while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+    while True:
+        _normal_iteration_available = (
+            (
+                api_call_count < agent.max_iterations
+                and agent.iteration_budget.remaining > 0
+            )
+            or agent._budget_grace_call
+        )
+        _using_reserved_final_tool_call = bool(
+            typed_final_tool_repair_pending
+            and getattr(agent, "required_final_tool_contract", None)
+            and not agent._has_required_final_tool_delivery(messages)
+        )
+
+        if not _normal_iteration_available and not _using_reserved_final_tool_call:
+            # A typed commit is the durable completion boundary. If ordinary
+            # work used the last normal iteration (often ending on a tool
+            # result), spend only the separately bounded repair grant. This is
+            # deliberately unavailable to legacy required-tool consumers.
+            if (
+                getattr(agent, "required_final_tool_contract", None)
+                and not failed
+                and not interrupted
+                and not external_tool_pending_payload
+                and not agent._has_required_final_tool_delivery(messages)
+                and _append_required_final_tool_repair()
+            ):
+                continue
+            break
+
+        if _using_reserved_final_tool_call:
+            typed_final_tool_repair_pending = False
+
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()
 
@@ -712,7 +790,13 @@ def run_conversation(
         # Grace call: the budget is exhausted but we gave the model one
         # more chance.  Consume the grace flag so the loop exits after
         # this iteration regardless of outcome.
-        if agent._budget_grace_call:
+        if _using_reserved_final_tool_call:
+            logger.info(
+                "Using reserved typed final-tool commit call (%d/%d)",
+                required_final_tool_attempts,
+                agent.required_final_tool_max_attempts,
+            )
+        elif agent._budget_grace_call:
             agent._budget_grace_call = False
         elif not agent.iteration_budget.consume():
             _turn_exit_reason = "budget_exhausted"
@@ -1035,10 +1119,11 @@ def run_conversation(
             agent._emit_status("❌ Ollama runtime context is too small for Hermes tool use")
             api_call_count -= 1
             agent._api_call_count = api_call_count
-            try:
-                agent.iteration_budget.refund()
-            except Exception:
-                pass
+            if not _using_reserved_final_tool_call:
+                try:
+                    agent.iteration_budget.refund()
+                except Exception:
+                    pass
             break
         
         # Thinking spinner for quiet mode (animated during API call)
@@ -3735,7 +3820,12 @@ def run_conversation(
 
         if _retry.restart_with_compressed_messages:
             api_call_count -= 1
-            agent.iteration_budget.refund()
+            if _using_reserved_final_tool_call:
+                # Compression is an internal retry of the same provider call,
+                # not another commit grant.
+                typed_final_tool_repair_pending = True
+            else:
+                agent.iteration_budget.refund()
             # Count compression restarts toward the retry limit to prevent
             # infinite loops when compression reduces messages but not enough
             # to fit the context window.
@@ -4281,6 +4371,39 @@ def run_conversation(
                     assistant_message.tool_calls
                 )
 
+                if _using_reserved_final_tool_call:
+                    allowed_commit_tools = set(agent.required_final_tool_names)
+                    invalid_reserved_calls = [
+                        tool_call
+                        for tool_call in assistant_message.tool_calls
+                        if agent._get_tool_call_name_static(tool_call)
+                        not in allowed_commit_tools
+                    ]
+                    if invalid_reserved_calls:
+                        # Never dispatch an unadvertised research or mutation
+                        # tool from the commit reserve. Complete the provider
+                        # message sequence locally; the next bounded nudge may
+                        # retry, otherwise the typed contract fails closed.
+                        for tool_call in assistant_message.tool_calls:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "name": agent._get_tool_call_name_static(
+                                        tool_call
+                                    ),
+                                    "tool_call_id": agent._get_tool_call_id_static(
+                                        tool_call
+                                    ),
+                                    "content": (
+                                        "Tool unavailable: this workflow is in "
+                                        "typed commit-only finalization."
+                                    ),
+                                    "_required_final_tool_synthetic": True,
+                                }
+                            )
+                        _turn_exit_reason = "typed_final_tool_non_commit_call"
+                        continue
+
                 # Close any open streaming display (response box, reasoning
                 # box) before tool execution begins.  Intermediate turns may
                 # have streamed early content that opened the response box;
@@ -4367,7 +4490,10 @@ def run_conversation(
                 # execute_code (programmatic tool calling).  These are
                 # cheap RPC-style calls that shouldn't eat the budget.
                 _tc_names = {tc.function.name for tc in assistant_message.tool_calls}
-                if _tc_names == {"execute_code"}:
+                if (
+                    _tc_names == {"execute_code"}
+                    and not _using_reserved_final_tool_call
+                ):
                     agent.iteration_budget.refund()
                 
                 # Use real token counts from the API response to decide
@@ -4855,7 +4981,10 @@ def run_conversation(
                 break
 
     if (
-        final_response is not None
+        (
+            final_response is not None
+            or getattr(agent, "required_final_tool_contract", None)
+        )
         and not failed
         and not interrupted
         and not external_tool_pending_payload
